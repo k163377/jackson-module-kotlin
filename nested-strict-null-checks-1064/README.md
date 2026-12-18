@@ -30,6 +30,10 @@
 
 ## 15試作の比較
 
+[Claude アーティファクト「入れ子 StrictNullChecks 試作の比較」](https://claude.ai/artifact/RNUFwHVA3xG4fYBM3h3w8t)（保存時の閲覧権限は所有者のみ）。2026-12-13 の最終版では下表の6方式に絞り、見逃しが起きる Kotlin のコード例と databind 内部への依存を比較している。退行が出た方式も含む全15試作の結果は [48ケースの比較表](observations/real.tsv) で確認できる。
+
+**追記**　内容デシリアライザが未指定のときだけ独自変換を提供する例で、アーティファクトの `copy` 欄は「記録なし」となっている。[追加検証の結果](observations/copy/Paths.log)、通常引数と委譲引数では独自変換が失われ、`@JsonAnySetter` では維持された。
+
 [Real.kt](probes/Real.kt) の48ケースで退行を観測しなかった6案を先に比較する。全案が標準の `List<List<Int>>` の `[[null]]` を拒否できた。一方、独自デシリアライザを持つ葉では全案が見逃した。下表の「独自変換」は、この48ケースとは別の [Paths.kt](probes/Paths.kt) と [Deep.kt](probes/Deep.kt) で確認した。
 
 | 試作 | どこで処理を補うか | 見逃しや互換性の問題 |
