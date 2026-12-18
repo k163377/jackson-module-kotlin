@@ -1,0 +1,247 @@
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+index 02968be..59fcd16 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+@@ -75,6 +75,7 @@ class KotlinModule private constructor(
+ 
+         context.addValueInstantiators(KotlinInstantiators(cache, nullToEmptyCollection, nullToEmptyMap, nullIsSameAsDefault))
+ 
++        if (strictNullChecks) context.addDeserializerModifier(ScopedChecks(cache, context))
+         if (singletonSupport) {
+             // [module-kotlin#225]: keep Kotlin singletons as singletons
+             context.addDeserializerModifier(KotlinValueDeserializerModifier)
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+index 2196565..972fe23 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+@@ -179,16 +179,24 @@ internal class KotlinNamesAnnotationIntrospector(
+                 ?.let { config.constructType(it) }
+         } ?: baseType
+ 
++    // StrictNullChecks for the immediate contents of the parameter, see KotlinStrictNullChecks.kt
+     override fun findSetterInfo(config: MapperConfig<*>, ann: Annotated): JsonSetter.Value = ann.takeIf { strictNullChecks }
+-        ?.let { _ ->
+-            findKotlinParameter(ann)?.let { param ->
+-                if (param.requireStrictNullCheck(ann.type)) {
+-                    JsonSetter.Value.forContentNulls(Nulls.FAIL)
+-                } else {
+-                    null
+-                }
++        ?.let { findKotlinParameter(it) }
++        ?.takeIf { param ->
++            val projection = param.type.contentProjection(ann.type)
++
++            if (config.annotationIntrospector.hasAnySetter(config, ann) == true) {
++                // The property databind builds for an any-setter is the one for each value of the Map,
++                // and this is applied to that property: what matters is the contents of the values.
++                projection?.type
++                    ?.takeIf { projection.variance != KVariance.IN }
++                    ?.contentProjection(ann.type.contentType)
++                    ?.rejectsNull(nested = true) == true
++            } else {
++                projection?.rejectsNull(nested = false) == true
+             }
+         }
++        ?.let { JsonSetter.Value.forContentNulls(Nulls.FAIL) }
+         ?: super.findSetterInfo(config, ann)
+ 
+     override fun findPreferredCreator(
+@@ -224,24 +232,6 @@ internal class KotlinNamesAnnotationIntrospector(
+     }
+ }
+ 
+-private fun KParameter.markedNonNullAt(index: Int): Boolean {
+-    val projection = type.arguments.getOrNull(index) ?: return false
+-
+-    // Contents in a use-site `in` projected position are not checked
+-    // because null may be entered regardless of the nullability of the type argument
+-    // (e.g. Array<in String> may actually be Array<Any?>).
+-    return if (projection.variance == KVariance.IN) {
+-        false
+-    } else {
+-        projection.type?.isMarkedNullable == false
+-    }
+-}
+-
+-private fun KParameter.requireStrictNullCheck(type: JavaType): Boolean =
+-    ((type.isArrayType || type.isCollectionLikeType) && this.markedNonNullAt(0)) ||
+-            (type.isMapLikeType && this.markedNonNullAt(1))
+-
+-
+ // If it is not a Kotlin class or an Enum, Creator is not used
+ private fun AnnotatedClass.creatableKotlinClass(): KClass<*>? = annotated
+     .takeIf { it.isKotlinClass() && !it.isEnum }
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt
+new file mode 100644
+index 0000000..8af3c0f
+--- /dev/null
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt
+@@ -0,0 +1,138 @@
++package tools.jackson.module.kotlin
++
++import com.fasterxml.jackson.annotation.Nulls
++import tools.jackson.core.JsonParser
++import tools.jackson.databind.*
++import tools.jackson.databind.annotation.JsonDeserialize
++import tools.jackson.databind.cfg.MapperBuilder
++import tools.jackson.databind.deser.*
++import tools.jackson.databind.deser.std.StdDeserializer
++import tools.jackson.databind.introspect.AnnotatedParameter
++import kotlin.reflect.*
++import kotlin.reflect.full.allSupertypes
++import kotlin.reflect.full.withNullability
++
++/** Resolve the element or map value as declared in Kotlin, including reordered type parameters. */
++internal fun KType.contentProjection(type: JavaType): KTypeProjection? {
++    if (type.isArrayType) return arguments.firstOrNull()
++    if (!type.isCollectionLikeType && !type.isMapLikeType) return null
++    val raw = classifier as? KClass<*> ?: return null
++    val target = if (type.isMapLikeType) Map::class else Iterable::class
++    val index = if (type.isMapLikeType) 1 else 0
++    if (raw == target || raw == List::class || raw == Set::class || raw == Collection::class) {
++        return arguments.getOrNull(index)
++    }
++
++    // For Tagged<Tag, E> : ArrayList<E>(), Iterable<E> identifies E as the element.
++    val inherited = raw.allSupertypes.firstOrNull { it.classifier == target }
++        ?.arguments?.getOrNull(index) ?: return null
++    // A fixed element declared in Java has no Kotlin nullability, even if reflection shows String.
++    val parameter = inherited.type?.classifier as? KTypeParameter ?: return inherited.takeIf { raw.java.isKotlinClass() }
++    val actual = arguments.getOrNull(raw.typeParameters.indexOf(parameter)) ?: return null
++    val argument = actual.type ?: return null
++    // A subtype can declare nullable elements even for a non-null argument, e.g. ArrayList<E?>.
++    return if (inherited.type?.isMarkedNullable == true) actual.copy(type = argument.withNullability(true)) else actual
++}
++
++// Preserve the existing immediate-content check for type parameters. At newly checked levels,
++// JavaType cannot distinguish T = String from T = String?, so require a non-null bound.
++internal fun KTypeProjection.rejectsNull(nested: Boolean): Boolean {
++    val content = type ?: return false
++    if (variance == KVariance.IN || content.isMarkedNullable) return false
++    val parameter = content.classifier as? KTypeParameter ?: return true
++    return !nested || parameter.upperBounds.any { !it.isMarkedNullable && it.classifier is KClass<*> }
++}
++
++
++internal class ScopedChecks(private val cache: ReflectionCache, private val setup: JacksonModule.SetupContext) : ValueDeserializerModifier() {
++    override fun updateBuilder(config: DeserializationConfig, bean: BeanDescription.Supplier, builder: BeanDeserializerBuilder): BeanDeserializerBuilder {
++        val inst = builder.valueInstantiator as? KotlinValueInstantiator ?: return builder
++        for (p in builder.properties) {
++            if (p !is CreatorProperty || p.hasValueDeserializer() || p.isInjectionOnly || p.type.contentType?.isContainerType != true) continue
++            val member = p.member as? AnnotatedParameter ?: continue
++            val levels = levels(config, member, p.type) ?: continue
++            builder.addOrReplaceProperty(Pending(p, levels), true)
++        }
++        val any = builder.anySetter
++        if (any != null && !any.hasValueDeserializer() && any.type.contentType?.isContainerType == true) {
++            val member = any.property.member as? AnnotatedParameter
++            if (member != null) {
++                levels(config, member, any.type, true)?.let {
++                    builder.setAnySetter(null)
++                    builder.setAnySetter(PendingAny(any, it))
++                }
++            }
++        }
++        inst.checkDelegates { member, type ->
++            val lev = levels(config, member, type)
++            if (lev == null) type else type.withValueHandler(Delegate(type, lev))
++        }
++        return builder
++    }
++
++    private fun levels(config: DeserializationConfig, member: AnnotatedParameter, root: JavaType, any: Boolean = false): List<Boolean>? {
++        if (root.contentType?.isContainerType != true || root.valueHandler != null || root.contentType.valueHandler != null) return null
++        val annotation = member.getAnnotation(JsonDeserialize::class.java)
++        if (annotation != null && (annotation.using != ValueDeserializer.None::class || annotation.contentUsing != ValueDeserializer.None::class)) return null
++        var k = cache.findKotlinParameter(member)?.type ?: return null
++        if (any) k = k.contentProjection(member.type)?.type ?: return null
++        val factory = ((setup.owner as? MapperBuilder<*, *>)?.deserializerFactory() as? BasicDeserializerFactory)?.factoryConfig ?: return null
++        val result = mutableListOf<Boolean>()
++        var type = root
++        while (type.contentType?.isContainerType == true) {
++            if (!type.isArrayType && !type.rawClass.name.startsWith("java.util.") && !type.rawClass.name.startsWith("kotlin.collections.")) break
++            val p = k.contentProjection(type) ?: break
++            if (p.variance == KVariance.IN) break
++            k = p.type ?: break
++            type = type.contentType
++            if (type.valueHandler != null || k.classifier !is KClass<*>) break
++            val leaf = type.contentType ?: break
++            if (factory.deserializers().any { it !is KotlinDeserializers && (it.hasDeserializerFor(config, type.rawClass) || it.hasDeserializerFor(config, leaf.rawClass)) }) break
++            val ai = config.annotationIntrospector
++            if (ai.findDeserializer(config, config.classIntrospectorInstance().introspectClassAnnotations(type)) != null) break
++            if (!leaf.isContainerType && (leaf.valueHandler != null || ai.findDeserializer(config, config.classIntrospectorInstance().introspectClassAnnotations(leaf)) != null)) break
++            result += k.contentProjection(type)?.rejectsNull(true) == true
++        }
++        return result.takeIf { it.any { it } }
++    }
++}
++
++private class Pending(src: CreatorProperty, private val levels: List<Boolean>) : CreatorProperty(src, src.fullName) {
++    override fun withValueDeserializer(d: ValueDeserializer<*>): SettableBeanProperty =
++        if (d.standard()) Scoped(this, d, levels) else super.withValueDeserializer(d)
++}
++
++private class Scoped(src: CreatorProperty, d: ValueDeserializer<*>, private val levels: List<Boolean>) : CreatorProperty(src, d, d) {
++    override fun getMetadata() = MetadataForContents(super.getMetadata(), levels)
++}
++
++private class PendingAny(private val src: SettableAnyProperty, private val levels: List<Boolean>) : SettableAnyProperty(src,null,null,null) {
++    override fun getProperty() = scoped(src.property, levels)
++    override fun withValueDeserializer(d: ValueDeserializer<Any>) = src.withValueDeserializer(d)
++    override fun getParameterIndex() = src.parameterIndex
++    override fun _set(ctxt:DeserializationContext, obj:Any, name:Any, value:Any?) = src.set(ctxt,obj,name,value)
++}
++
++private class Delegate(private val type:JavaType, private val levels:List<Boolean>) : StdDeserializer<Any>(type) {
++    override fun createContextual(ctxt: DeserializationContext, p: BeanProperty?): ValueDeserializer<*> {
++        val d = ctxt.findNonContextualValueDeserializer(type)
++        return ctxt.handleSecondaryContextualization(d, if (p!=null && d.standard()) scoped(p, levels) else p, type)
++    }
++    override fun deserialize(p: JsonParser, ctxt: DeserializationContext): Any? = ctxt.readValue(p, type)
++}
++
++private fun scoped(p: BeanProperty, levels:List<Boolean>) = object: BeanProperty.Delegating(p) {
++    private val md = MetadataForContents(p.metadata, levels)
++    override fun getMetadata() = md
++}
++private tailrec fun ValueDeserializer<*>.standard(): Boolean {
++    val d = delegatee ?: return javaClass.name.startsWith("tools.jackson.databind.deser.jdk.")
++    return d.standard()
++}
++private class MetadataForContents(md: PropertyMetadata, private val levels: List<Boolean>, private val depth: Int = 0) :
++    PropertyMetadata(md.required, md.description, md.index, md.defaultValue, md.mergeInfo, md.valueNulls, md.contentNulls) {
++    override fun withNulls(value: Nulls?, content: Nulls?): PropertyMetadata {
++        val next = super.withNulls(value, if (levels[depth]) Nulls.FAIL else content)
++        return if (depth + 1 == levels.size) next else MetadataForContents(next, levels, depth+1)
++    }
++}
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+index 396a1ac..c4a0c0b 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+@@ -12,6 +12,7 @@ import tools.jackson.databind.deser.ValueInstantiators
+ import tools.jackson.databind.deser.bean.PropertyValueBuffer
+ import tools.jackson.databind.deser.std.StdValueInstantiator
+ import tools.jackson.databind.exc.InvalidNullException
++import tools.jackson.databind.introspect.AnnotatedParameter
+ import java.lang.reflect.TypeVariable
+ import kotlin.reflect.KParameter
+ import kotlin.reflect.KType
+@@ -25,6 +26,17 @@ internal class KotlinValueInstantiator(
+     private val nullToEmptyMap: Boolean,
+     private val nullIsSameAsDefault: Boolean
+ ) : StdValueInstantiator(src) {
++    internal fun checkDelegates(check: (AnnotatedParameter, JavaType) -> JavaType) {
++        if (_delegateType?.contentType?.isContainerType == true) {
++            val index = _delegateArguments?.indexOfFirst { it == null } ?: 0
++            if (index >= 0) _delegateType = check(_delegateCreator.getParameter(index), _delegateType)
++        }
++        if (_arrayDelegateType?.contentType?.isContainerType == true) {
++            val index = _arrayDelegateArguments?.indexOfFirst { it == null } ?: 0
++            if (index >= 0) _arrayDelegateType = check(_arrayDelegateCreator.getParameter(index), _arrayDelegateType)
++        }
++    }
++
+     private fun JavaType.requireEmptyValue() =
+         (nullToEmptyCollection && this.isCollectionLikeType) || (nullToEmptyMap && this.isMapLikeType)
+ 

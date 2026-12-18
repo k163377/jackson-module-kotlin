@@ -1,3 +1,5 @@
+> **[StrictNullChecks の調査と再開手順](nested-strict-null-checks-1064/README.md)**　#1064 の回帰テスト、15試作の比較、databind の差分を収録しています。
+
 [![Maven Central](https://maven-badges.sml.io/sonatype-central/tools.jackson.module/jackson-module-kotlin/badge.svg)](https://mvnrepository.com/artifact/tools.jackson.module/jackson-module-kotlin)
 [![Change log](https://img.shields.io/badge/change%20log-%E2%96%A4-yellow.svg)](./release-notes/VERSION)
 [![Tidelift](https://tidelift.com/badges/package/maven/com.fasterxml.jackson.module:jackson-module-kotlin)](https://tidelift.com/subscription/pkg/maven-com-fasterxml-jackson-module-jackson-module-kotlin?utm_source=maven-com-fasterxml-jackson-module-jackson-module-kotlin&utm_medium=referral&utm_campaign=readme)

@@ -1,0 +1,271 @@
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+index 2196565d..1470b6a8 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+@@ -26,6 +26,8 @@ import kotlin.reflect.KMutableProperty1
+ import kotlin.reflect.KParameter
+ import kotlin.reflect.KProperty1
+ import kotlin.reflect.KType
++import kotlin.reflect.KTypeParameter
++import kotlin.reflect.KTypeProjection
+ import kotlin.reflect.KVariance
+ import kotlin.reflect.full.createType
+ import kotlin.reflect.full.declaredMemberProperties
+@@ -33,6 +35,7 @@ import kotlin.reflect.full.hasAnnotation
+ import kotlin.reflect.full.memberProperties
+ import kotlin.reflect.full.primaryConstructor
+ import kotlin.reflect.full.valueParameters
++import kotlin.reflect.full.withNullability
+ import kotlin.reflect.jvm.javaGetter
+ import kotlin.reflect.jvm.javaSetter
+ import kotlin.reflect.jvm.javaType
+@@ -224,22 +227,77 @@ internal class KotlinNamesAnnotationIntrospector(
+     }
+ }
+ 
+-private fun KParameter.markedNonNullAt(index: Int): Boolean {
+-    val projection = type.arguments.getOrNull(index) ?: return false
++/**
++ * Replaces the type parameter referenced by this projection with the argument given at the use-site.
++ * [parameters] are the type parameters of the class declaring this projection,
++ * and [arguments] are the arguments applied to that class.
++ */
++private fun KTypeProjection.substitute(
++    parameters: List<KTypeParameter>,
++    arguments: List<KTypeProjection>
++): KTypeProjection {
++    // The contents are bound to a concrete type, e.g. class Samples : ArrayList<String>().
++    val parameter = type?.classifier as? KTypeParameter ?: return this
++    // A type parameter that is out of scope, e.g. one declared by an outer class, can not be resolved.
++    val argument = arguments.getOrNull(parameters.indexOf(parameter)) ?: return KTypeProjection.STAR
++    val argumentType = argument.type ?: return KTypeProjection.STAR
++
++    // The type parameter may be inherited as nullable, e.g. class Samples<E> : ArrayList<E?>(),
++    // in which case the contents are nullable regardless of the given argument.
++    val substituted = if (type?.isMarkedNullable == true) argumentType.withNullability(true) else argumentType
++    val projectedVariance = if (variance == KVariance.IN) KVariance.IN else argument.variance
++
++    return KTypeProjection(projectedVariance, substituted)
++}
++
++/**
++ * Resolves the type argument bound to the [targetIndex]-th type parameter of [target] as seen from this class,
++ * where [arguments] are the type arguments applied to this class.
++ * Returns `null` if it can not be determined.
++ */
++private fun KClass<*>.resolveContentProjection(
++    arguments: List<KTypeProjection>,
++    target: KClass<*>,
++    targetIndex: Int
++): KTypeProjection? {
++    if (this == target) return arguments.getOrNull(targetIndex)
++
++    // Only a direct supertype describes its arguments in terms of the type parameters of this class,
++    // so the hierarchy is walked one step at a time, substituting the arguments on the way.
++    // This is required because the contents are not necessarily the first type argument
++    // (e.g. the contents of Tagged<Tag, E> : ArrayList<E> are the second).
++    return supertypes.firstNotNullOfOrNull inheritance@{ supertype ->
++        val superClass = supertype.classifier as? KClass<*> ?: return@inheritance null
++        // Branches that do not lead to the target are not worth walking.
++        if (!target.java.isAssignableFrom(superClass.java)) return@inheritance null
++
++        superClass.resolveContentProjection(
++            supertype.arguments.map { it.substitute(typeParameters, arguments) },
++            target,
++            targetIndex
++        )
++    }
++}
++
++private fun KType.resolveContentProjection(target: KClass<*>, targetIndex: Int): KTypeProjection? =
++    // A type parameter (e.g. the T of TestClass<T>) has no arguments to resolve.
++    (classifier as? KClass<*>)?.resolveContentProjection(arguments, target, targetIndex)
+ 
++private fun KTypeProjection.isMarkedNonNull(): Boolean = when (variance) {
+     // Contents in a use-site `in` projected position are not checked
+     // because null may be entered regardless of the nullability of the type argument
+     // (e.g. Array<in String> may actually be Array<Any?>).
+-    return if (projection.variance == KVariance.IN) {
+-        false
+-    } else {
+-        projection.type?.isMarkedNullable == false
+-    }
++    KVariance.IN -> false
++    else -> type?.isMarkedNullable == false
+ }
+ 
+-private fun KParameter.requireStrictNullCheck(type: JavaType): Boolean =
+-    ((type.isArrayType || type.isCollectionLikeType) && this.markedNonNullAt(0)) ||
+-            (type.isMapLikeType && this.markedNonNullAt(1))
++private fun KParameter.requireStrictNullCheck(javaType: JavaType): Boolean = when {
++    // An array can not be subclassed, so its contents are always bound to the first type argument.
++    javaType.isArrayType -> type.arguments.getOrNull(0)
++    javaType.isCollectionLikeType -> type.resolveContentProjection(Iterable::class, 0)
++    javaType.isMapLikeType -> type.resolveContentProjection(Map::class, 1)
++    else -> null
++}?.isMarkedNonNull() == true
+ 
+ 
+ // If it is not a Kotlin class or an Enum, Creator is not used
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/StrictNullChecksTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/StrictNullChecksTest.kt
+index 9a78d50e..0f0ec594 100644
+--- a/src/test/kotlin/tools/jackson/module/kotlin/test/StrictNullChecksTest.kt
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/StrictNullChecksTest.kt
+@@ -202,16 +202,14 @@ class StrictNullChecksTest {
+ 
+     /** tests for subtypes whose type parameters are not aligned with the contents */
+ 
+-    // The contents are looked up by a fixed index into the type arguments of the declared type,
+-    // so for a subtype that does not accept the contents at that index
+-    // the nullability of an unrelated type argument is checked instead.
++    // The contents are resolved from the type argument bound to the element type parameter
++    // of the inherited Collection, so the unrelated `Tag` never affects the check.
+     private class TaggedList<Tag, E> : ArrayList<E>()
+ 
+     private data class ClassWithTaggedListOfInt(val samples: TaggedList<String, Int>)
+ 
+     @Test
+     fun testTaggedListOfInt() {
+-        // Rejected because `Tag` is non-null, not because `E` is.
+         assertThrows<InvalidNullException> {
+             val json = """{"samples":[1, null]}"""
+             mapper.readValue<ClassWithTaggedListOfInt>(json)
+@@ -222,31 +220,39 @@ class StrictNullChecksTest {
+ 
+     @Test
+     fun testTaggedListOfNullableInt() {
+-        // `E` is nullable, but the non-null `Tag` is checked and the contents are rejected.
+-        assertThrows<InvalidNullException> {
+-            val json = """{"samples":[1, null]}"""
+-            mapper.readValue<ClassWithTaggedListOfNullableInt>(json)
+-        }
++        val json = """{"samples":[1, null]}"""
++        val stateObj = mapper.readValue<ClassWithTaggedListOfNullableInt>(json)
++        assertEquals(listOf(1, null), stateObj.samples.toList())
+     }
+ 
+     private data class ClassWithNullableTaggedListOfInt(val samples: TaggedList<String?, Int>)
+ 
+     @Test
+     fun testNullableTaggedListOfInt() {
+-        // `E` is non-null, but the nullable `Tag` is checked and the contents are accepted.
+-        val json = """{"samples":[1, null]}"""
+-        val stateObj = mapper.readValue<ClassWithNullableTaggedListOfInt>(json)
+-        assertEquals(listOf(1, null), stateObj.samples.toList())
++        assertThrows<InvalidNullException> {
++            val json = """{"samples":[1, null]}"""
++            mapper.readValue<ClassWithNullableTaggedListOfInt>(json)
++        }
+     }
+ 
+     private data class ClassWithInProjectionTaggedListOfInt(val samples: TaggedList<in String, Int>)
+ 
+     @Test
+     fun testInProjectionTaggedListOfInt() {
+-        // `E` is non-null and is not projected, but the in projected `Tag` is checked
+-        // and the contents are accepted.
++        // Only the contents are exempted from the check by an in projection,
++        // so the in projected `Tag` does not allow null contents.
++        assertThrows<InvalidNullException> {
++            val json = """{"samples":[1, null]}"""
++            mapper.readValue<ClassWithInProjectionTaggedListOfInt>(json)
++        }
++    }
++
++    private data class ClassWithInProjectionContentsTaggedList(val samples: TaggedList<String, in Int>)
++
++    @Test
++    fun testInProjectionContentsTaggedList() {
+         val json = """{"samples":[1, null]}"""
+-        val stateObj = mapper.readValue<ClassWithInProjectionTaggedListOfInt>(json)
++        val stateObj = mapper.readValue<ClassWithInProjectionContentsTaggedList>(json)
+         assertEquals(listOf(1, null), stateObj.samples.toList())
+     }
+ 
+@@ -256,7 +262,6 @@ class StrictNullChecksTest {
+ 
+     @Test
+     fun testTaggedMapOfInt() {
+-        // Rejected because `K` is non-null, not because `V` is.
+         assertThrows<InvalidNullException> {
+             val json = """{ "samples": { "key": null } }"""
+             mapper.readValue<ClassWithTaggedMapOfInt>(json)
+@@ -267,20 +272,70 @@ class StrictNullChecksTest {
+ 
+     @Test
+     fun testTaggedMapOfNullableInt() {
+-        // `V` is nullable, but the non-null `K` is checked and the contents are rejected.
++        val json = """{ "samples": { "key": null } }"""
++        val stateObj = mapper.readValue<ClassWithTaggedMapOfNullableInt>(json)
++        assertEquals(mapOf<String, Int?>("key" to null), stateObj.samples.toMap())
++    }
++
++    private data class ClassWithNullableKeyTaggedMapOfInt(val samples: TaggedMap<String, String?, Int>)
++
++    @Test
++    fun testNullableKeyTaggedMapOfInt() {
++        // The nullability of the key does not affect the check on the value.
+         assertThrows<InvalidNullException> {
+             val json = """{ "samples": { "key": null } }"""
+-            mapper.readValue<ClassWithTaggedMapOfNullableInt>(json)
++            mapper.readValue<ClassWithNullableKeyTaggedMapOfInt>(json)
+         }
+     }
+ 
+-    private data class ClassWithNullableKeyTaggedMapOfInt(val samples: TaggedMap<String, String?, Int>)
++    /** tests for subtypes that bind the contents themselves */
++
++    private class IntList : ArrayList<Int>()
++
++    private data class ClassWithIntList(val samples: IntList)
+ 
+     @Test
+-    fun testNullableKeyTaggedMapOfInt() {
+-        // `V` is non-null, but the nullable `K` is checked and the contents are accepted.
+-        val json = """{ "samples": { "key": null } }"""
+-        val stateObj = mapper.readValue<ClassWithNullableKeyTaggedMapOfInt>(json)
+-        assertEquals(mapOf<String, Int?>("key" to null), stateObj.samples.toMap())
++    fun testIntList() {
++        assertThrows<InvalidNullException> {
++            val json = """{"samples":[1, null]}"""
++            mapper.readValue<ClassWithIntList>(json)
++        }
++    }
++
++    private class NullableIntList : ArrayList<Int?>()
++
++    private data class ClassWithNullableIntList(val samples: NullableIntList)
++
++    @Test
++    fun testNullableIntList() {
++        val json = """{"samples":[1, null]}"""
++        val stateObj = mapper.readValue<ClassWithNullableIntList>(json)
++        assertEquals(listOf(1, null), stateObj.samples.toList())
++    }
++
++    // The type parameter of ArrayList is also named E, but the contents are bound to T.
++    // Matching the inherited type parameter by name instead of by position would pick up the tag.
++    private class ShadowedTagList<E, T> : ArrayList<T>()
++
++    private data class ClassWithShadowedTagList(val samples: ShadowedTagList<String?, Int>)
++
++    @Test
++    fun testShadowedTagList() {
++        assertThrows<InvalidNullException> {
++            val json = """{"samples":[1, null]}"""
++            mapper.readValue<ClassWithShadowedTagList>(json)
++        }
++    }
++
++    private class NullableContentsList<E> : ArrayList<E?>()
++
++    private data class ClassWithNullableContentsList(val samples: NullableContentsList<Int>)
++
++    @Test
++    fun testNullableContentsList() {
++        // The contents are inherited as nullable, so a non-null argument does not make them non-null.
++        val json = """{"samples":[1, null]}"""
++        val stateObj = mapper.readValue<ClassWithNullableContentsList>(json)
++        assertEquals(listOf(1, null), stateObj.samples.toList())
+     }
+ }

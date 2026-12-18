@@ -1,0 +1,34 @@
+   L<M<S,Any?>> [{t:null}] | expect=OK | OK LMNullable(v=[{t=null}])
+   L<M<S,Any?>> [null] | expect=EX | EX InvalidNullException: Invalid `null` value encountered for property "v"
+   M<S,L<M<S,Any?>>> {s:[{t:null}]} | expect=OK | OK MLMNullable(v={s=[{t=null}]})
+!! L<M<S,Any>> [{t:null}] | expect=EX | OK LMNonNull(v=[{t=null}])
+   L<L<Int?>> [[null]] | expect=OK | OK LLNullable(v=[[null]])
+!! L<L<Int>> [[null]] | expect=EX | OK LLNonNull(v=[[null]])
+   L<L<Int>> [null] | expect=EX | EX InvalidNullException: Invalid `null` value encountered for property "v"
+   L<L<Int>?> [null] | expect=OK | OK LNullableL(v=[null])
+!! L<L<Int>?> [[null]] | expect=EX | OK LNullableL(v=[[null]])
+   A<A<Int?>> [[null]] | expect=OK | OK [[null]]
+!! A<A<Int>> [[null]] | expect=EX | OK [[null]]
+!! L<L<L<Int>>> [[[null]]] | expect=EX | OK LLLNonNull(v=[[[null]]])
+!! L<L<L<Int>>> [[null]] | expect=EX | OK LLLNonNull(v=[[null]])
+   L<L<L<Int?>>> [[[null]]] | expect=OK | OK LLLInnerNullable(v=[[[null]]])
+   L<L<L<Int>>?> [null] | expect=OK | OK LNullableLL(v=[null])
+!! L<L<L<Int>>?> [[null]] | expect=EX | OK LNullableLL(v=[[null]])
+!! L<L<L<Int>>?> [[[null]]] | expect=EX | OK LNullableLL(v=[[[null]]])
+   L<L<L<Int>?>> [null] | expect=EX | EX InvalidNullException: Invalid `null` value encountered for property "v"
+   L<L<L<Int>?>> [[null]] | expect=OK | OK LLNullableL(v=[[null]])
+!! L<L<L<Int>?>> [[[null]]] | expect=EX | OK LLNullableL(v=[[[null]]])
+   @FAIL L<L<Int?>> [null] | expect=EX | EX InvalidNullException: Invalid `null` value encountered for property "v"
+   @FAIL L<L<Int?>> [[null]] | expect=OK | OK ExplicitFailLLNullable(v=[[null]])
+   custom Array<String> (handledType=null) root | expect=OK [custom] | OK [custom]
+   custom Array<String> (handledType=null) prop | expect=OK | OK [custom]
+   custom Array<String> (handledType=null) in List | expect=OK | OK [[custom]]
+   custom Array<String> (StdDeserializer) root | expect=OK [custom] | OK [custom]
+   custom Array<String> (StdDeserializer) prop | expect=OK | OK [custom]
+   custom List (handledType=null) root | expect=OK [custom] | OK [custom]
+   custom List (handledType=null) prop | expect=OK | OK ListProp(v=[custom])
+SKIP default, Map<String, Any?> nested untyped | OK {a={b=null}, c=[null]}
+SKIP default, Any root | OK {a={b=null}, c=[null]}
+plain, Any root nested | OK {a={b=null}, c=[[1, null]]}
+modifier replaces CollectionDeserializer, kotlin first | OK [replaced]
+modifier replaces CollectionDeserializer, kotlin last | OK [replaced]

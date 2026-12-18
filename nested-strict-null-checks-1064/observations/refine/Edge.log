@@ -1,0 +1,18 @@
+modifier-c-true=[[1]]
+modifier-c-false=[[1]]
+modifier-v-true=[[47]]
+modifier-v-false=[[47]]
+modifier-collection-true=[[47]]
+modifier-collection-false=[[47]]
+any-custom-true={key=[[47]]}
+any-custom-false={key=[[47]]}
+alias=InvalidNullException
+names=Names(a=[[1]], b=[[null]])
+unreported=[[2]]
+inject=InvalidNullException
+generic-null=Generic(v=[[null]])
+generic-non-null=Generic(v=[[null]])
+root={key=[[null]]}
+root-skip={key=[[null]]}
+ny-skip=NY(v=[[]])
+nn-skip=InvalidNullException

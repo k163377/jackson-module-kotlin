@@ -1,0 +1,93 @@
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/StrictNullChecksTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/StrictNullChecksTest.kt
+index 592085cd..9a78d50e 100644
+--- a/src/test/kotlin/tools/jackson/module/kotlin/test/StrictNullChecksTest.kt
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/StrictNullChecksTest.kt
+@@ -199,4 +199,88 @@ class StrictNullChecksTest {
+         val stateObj = mapper.readValue<ClassWithInProjectionMap>(json)
+         assertEquals(mapOf<String, Int?>("key" to null), stateObj.samples.toMap())
+     }
++
++    /** tests for subtypes whose type parameters are not aligned with the contents */
++
++    // The contents are looked up by a fixed index into the type arguments of the declared type,
++    // so for a subtype that does not accept the contents at that index
++    // the nullability of an unrelated type argument is checked instead.
++    private class TaggedList<Tag, E> : ArrayList<E>()
++
++    private data class ClassWithTaggedListOfInt(val samples: TaggedList<String, Int>)
++
++    @Test
++    fun testTaggedListOfInt() {
++        // Rejected because `Tag` is non-null, not because `E` is.
++        assertThrows<InvalidNullException> {
++            val json = """{"samples":[1, null]}"""
++            mapper.readValue<ClassWithTaggedListOfInt>(json)
++        }
++    }
++
++    private data class ClassWithTaggedListOfNullableInt(val samples: TaggedList<String, Int?>)
++
++    @Test
++    fun testTaggedListOfNullableInt() {
++        // `E` is nullable, but the non-null `Tag` is checked and the contents are rejected.
++        assertThrows<InvalidNullException> {
++            val json = """{"samples":[1, null]}"""
++            mapper.readValue<ClassWithTaggedListOfNullableInt>(json)
++        }
++    }
++
++    private data class ClassWithNullableTaggedListOfInt(val samples: TaggedList<String?, Int>)
++
++    @Test
++    fun testNullableTaggedListOfInt() {
++        // `E` is non-null, but the nullable `Tag` is checked and the contents are accepted.
++        val json = """{"samples":[1, null]}"""
++        val stateObj = mapper.readValue<ClassWithNullableTaggedListOfInt>(json)
++        assertEquals(listOf(1, null), stateObj.samples.toList())
++    }
++
++    private data class ClassWithInProjectionTaggedListOfInt(val samples: TaggedList<in String, Int>)
++
++    @Test
++    fun testInProjectionTaggedListOfInt() {
++        // `E` is non-null and is not projected, but the in projected `Tag` is checked
++        // and the contents are accepted.
++        val json = """{"samples":[1, null]}"""
++        val stateObj = mapper.readValue<ClassWithInProjectionTaggedListOfInt>(json)
++        assertEquals(listOf(1, null), stateObj.samples.toList())
++    }
++
++    private class TaggedMap<Tag, K, V> : HashMap<K, V>()
++
++    private data class ClassWithTaggedMapOfInt(val samples: TaggedMap<String, String, Int>)
++
++    @Test
++    fun testTaggedMapOfInt() {
++        // Rejected because `K` is non-null, not because `V` is.
++        assertThrows<InvalidNullException> {
++            val json = """{ "samples": { "key": null } }"""
++            mapper.readValue<ClassWithTaggedMapOfInt>(json)
++        }
++    }
++
++    private data class ClassWithTaggedMapOfNullableInt(val samples: TaggedMap<String, String, Int?>)
++
++    @Test
++    fun testTaggedMapOfNullableInt() {
++        // `V` is nullable, but the non-null `K` is checked and the contents are rejected.
++        assertThrows<InvalidNullException> {
++            val json = """{ "samples": { "key": null } }"""
++            mapper.readValue<ClassWithTaggedMapOfNullableInt>(json)
++        }
++    }
++
++    private data class ClassWithNullableKeyTaggedMapOfInt(val samples: TaggedMap<String, String?, Int>)
++
++    @Test
++    fun testNullableKeyTaggedMapOfInt() {
++        // `V` is non-null, but the nullable `K` is checked and the contents are accepted.
++        val json = """{ "samples": { "key": null } }"""
++        val stateObj = mapper.readValue<ClassWithNullableKeyTaggedMapOfInt>(json)
++        assertEquals(mapOf<String, Int?>("key" to null), stateObj.samples.toMap())
++    }
+ }

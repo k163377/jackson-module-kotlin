@@ -1,0 +1,21 @@
+=== refine ===
+793/799 failed=0 skips=6
+=== claude ===
+786/799 failed=7 skips=6
+delegatingCreatorUsesTheNestedType() org.opentest4j.AssertionFailedError: Expected an exception of class tools.jackson.databind.exc.InvalidNullException to be thrown, but was completed successfully with the result: <tools.jackson.module.kotlin.test.github.GitHub1064$Delegating@5dacf18d>.
+typeParametersRequireANonNullBoundForNewChecks() tools.jackson.databind.exc.InvalidNullException: Invalid `null` value encountered for property "values"
+inheritedElementAndValueTypesDetermineNullability() tools.jackson.databind.exc.InvalidNullException: Invalid `null` value encountered for property "values"
+anotherRefinerCanAssignAContentHandlerInEitherModuleOrder() org.opentest4j.AssertionFailedError: expected: <[[-1]]> but was: <[[1]]>
+contextualLeafDeserializersKeepTheOriginalPropertyType() org.opentest4j.AssertionFailedError: expected: <java.util.List> but was: <tools.jackson.module.kotlin.NestedStrictNullChecksInternalsTest.AnnotatedLeaf>
+wholePropertyDeserializerSeesUnmodifiedType() org.opentest4j.AssertionFailedError: actual value is not null ==> expected: <null> but was: <tools.jackson.module.kotlin.NestedContentNullChecks@5516ee5>
+registeredContainerIsWrappedOnlyOnce() org.opentest4j.AssertionFailedError: Expected value to be of type <tools.jackson.module.kotlin.NestedStrictNullChecksInternalsTest.OtherLinkedListDeserializer>, actual <class tools.jackson.module.kotlin.NestedStrictNullChecksInternalsTest$Wrapping>.
+=== bind ===
+791/799 failed=2 skips=6
+checksAreKeptWhenTheStandInIsNotContextualized() org.opentest4j.AssertionFailedError: Expected an exception of class tools.jackson.databind.exc.InvalidNullException to be thrown, but was completed successfully with the result: <LinkedNested(values=[[null]])>.
+nothingIsKeptBetweenReadsWhenTheStandInIsNotContextualized() org.opentest4j.AssertionFailedError: Expected an exception of class tools.jackson.databind.exc.InvalidNullException to be thrown, but was completed successfully with the result: <LinkedTags(values=[[null]])>.
+=== build ===
+[INFO] Tests run: 799, Failures: 0, Errors: 0, Skipped: 6
+=== scope ===
+[ERROR]   NestedStrictNullChecksInternalsTest.checksAreKeptWhenTheStandInIsNotContextualized:415 Expected an exception of class tools.jackson.databind.exc.InvalidNullException to be thrown, but was completed successfully with the result: <LinkedNested(values=[[null]])>.
+[ERROR]   NestedStrictNullChecksInternalsTest.nothingIsKeptBetweenReadsWhenTheStandInIsNotContextualized:446 Expected an exception of class tools.jackson.databind.exc.InvalidNullException to be thrown, but was completed successfully with the result: <LinkedTags(values=[[null]])>.
+[ERROR] Tests run: 799, Failures: 2, Errors: 0, Skipped: 6

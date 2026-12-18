@@ -1,0 +1,427 @@
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
+index 685d577..f7fa303 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
+@@ -41,7 +41,12 @@ enum class KotlinFeature(internal val enabledByDefault: Boolean) {
+      * may contain null values after deserialization.
+      * Enabling this will cause an [InvalidNullException] to be thrown if null is entered.
+      *
+-     * Internally, it will be the same as if [JsonSetter] (contentNulls = FAIL) had been granted.
++     * Immediate contents are checked as if [JsonSetter] (contentNulls = FAIL) had been specified.
++     * For nested collections, map values and object arrays on Kotlin creator parameters, each
++     * level follows its own nullability, e.g. `List<List<String?>>` accepts `[[null]]` but rejects `[null]`.
++     * Nested checks rely on standard databind container deserializers. They are skipped when
++     * another introspector has higher priority, a custom reader takes over, or the Kotlin
++     * element type is unknown (e.g. an unbounded type parameter).
+      *
+      * Disabling this option will not significantly improve throughput, so it is recommended to keep it enabled (see [jackson-module-kotlin#719]).
+      *
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+index 02968be..d93cc39 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+@@ -19,10 +19,8 @@ fun Class<*>.isKotlinClass(): Boolean = this.isAnnotationPresent(Metadata::class
+  *  using the default value provided in Kotlin.
+  * @property singletonSupport        Default: false.  Mode for singleton handling.
+  *  See [KotlinFeature.SingletonSupport]
+- * @property strictNullChecks        Default: false.  Whether to check deserialized collections.  With this disabled,
+- *  the default, collections which are typed to disallow null members
+- *  (e.g. List<String>) may contain null values after deserialization.  Enabling it
+- *  protects against this but has significant performance impact.
++ * @property strictNullChecks        Default: true.  Whether to reject null contents of Kotlin containers.
++ *  See [KotlinFeature.StrictNullChecks].
+  * @property kotlinPropertyNameAsImplicitName Default: false.  Whether to use the Kotlin property name as the implicit name.
+  *  See [KotlinFeature.KotlinPropertyNameAsImplicitName] for details.
+  * @property useJavaDurationConversion Default: false.  Whether to use [java.time.Duration] as a bridge for [kotlin.time.Duration].
+@@ -73,7 +71,9 @@ class KotlinModule private constructor(
+ 
+         val cache = ReflectionCache(reflectionCacheSize)
+ 
+-        context.addValueInstantiators(KotlinInstantiators(cache, nullToEmptyCollection, nullToEmptyMap, nullIsSameAsDefault))
++        context.addValueInstantiators(
++            KotlinInstantiators(cache, nullToEmptyCollection, nullToEmptyMap, nullIsSameAsDefault, context.takeIf { strictNullChecks })
++        )
+ 
+         if (singletonSupport) {
+             // [module-kotlin#225]: keep Kotlin singletons as singletons
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+index 2196565..7150e16 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+@@ -3,6 +3,7 @@ package tools.jackson.module.kotlin
+ import com.fasterxml.jackson.annotation.JsonProperty
+ import com.fasterxml.jackson.annotation.JsonSetter
+ import com.fasterxml.jackson.annotation.Nulls
++import tools.jackson.databind.DeserializationConfig
+ import tools.jackson.databind.DeserializationFeature
+ import tools.jackson.databind.JacksonModule
+ import tools.jackson.databind.JavaType
+@@ -179,18 +180,33 @@ internal class KotlinNamesAnnotationIntrospector(
+                 ?.let { config.constructType(it) }
+         } ?: baseType
+ 
++    // StrictNullChecks for the immediate contents of the parameter, see KotlinStrictNullChecks.kt
+     override fun findSetterInfo(config: MapperConfig<*>, ann: Annotated): JsonSetter.Value = ann.takeIf { strictNullChecks }
+-        ?.let { _ ->
+-            findKotlinParameter(ann)?.let { param ->
+-                if (param.requireStrictNullCheck(ann.type)) {
+-                    JsonSetter.Value.forContentNulls(Nulls.FAIL)
+-                } else {
+-                    null
+-                }
++        ?.let { findKotlinParameter(it) }
++        ?.takeIf { param ->
++            val projection = param.type.contentProjection(ann.type)
++
++            if (config.annotationIntrospector.hasAnySetter(config, ann) == true) {
++                // The property databind builds for an any-setter is the one for each value of the Map,
++                // and this is applied to that property: what matters is the contents of the values.
++                projection?.type
++                    ?.takeIf { projection.variance != KVariance.IN }
++                    ?.contentProjection(ann.type.contentType)
++                    ?.rejectsNull(nested = true) == true
++            } else {
++                projection?.rejectsNull(nested = false) == true
+             }
+         }
++        ?.let { JsonSetter.Value.forContentNulls(Nulls.FAIL) }
+         ?: super.findSetterInfo(config, ann)
+ 
++    // The any-setter is built separately from the creator property.
++    override fun findContentDeserializer(config: MapperConfig<*>, ann: Annotated): Any? {
++        if (!strictNullChecks || config !is DeserializationConfig || ann !is AnnotatedParameter ||
++            ann.type.contentType?.contentType?.isContainerType != true || config.annotationIntrospector.hasAnySetter(config, ann) != true) return null
++        return context.checksFor(config, cache, ann, ann.type)?.nested
++    }
++
+     override fun findPreferredCreator(
+         config: MapperConfig<*>,
+         valueClass: AnnotatedClass,
+@@ -224,24 +240,6 @@ internal class KotlinNamesAnnotationIntrospector(
+     }
+ }
+ 
+-private fun KParameter.markedNonNullAt(index: Int): Boolean {
+-    val projection = type.arguments.getOrNull(index) ?: return false
+-
+-    // Contents in a use-site `in` projected position are not checked
+-    // because null may be entered regardless of the nullability of the type argument
+-    // (e.g. Array<in String> may actually be Array<Any?>).
+-    return if (projection.variance == KVariance.IN) {
+-        false
+-    } else {
+-        projection.type?.isMarkedNullable == false
+-    }
+-}
+-
+-private fun KParameter.requireStrictNullCheck(type: JavaType): Boolean =
+-    ((type.isArrayType || type.isCollectionLikeType) && this.markedNonNullAt(0)) ||
+-            (type.isMapLikeType && this.markedNonNullAt(1))
+-
+-
+ // If it is not a Kotlin class or an Enum, Creator is not used
+ private fun AnnotatedClass.creatableKotlinClass(): KClass<*>? = annotated
+     .takeIf { it.isKotlinClass() && !it.isEnum }
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt
+new file mode 100644
+index 0000000..784ff29
+--- /dev/null
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt
+@@ -0,0 +1,231 @@
++package tools.jackson.module.kotlin
++
++import com.fasterxml.jackson.annotation.Nulls
++import tools.jackson.core.JsonParser
++import tools.jackson.databind.BeanProperty
++import tools.jackson.databind.DeserializationConfig
++import tools.jackson.databind.DeserializationContext
++import tools.jackson.databind.JacksonModule
++import tools.jackson.databind.JavaType
++import tools.jackson.databind.PropertyMetadata
++import tools.jackson.databind.PropertyName
++import tools.jackson.databind.ValueDeserializer
++import tools.jackson.databind.cfg.DeserializerFactoryConfig
++import tools.jackson.databind.annotation.JsonDeserialize
++import tools.jackson.databind.cfg.MapperBuilder
++import tools.jackson.databind.deser.BasicDeserializerFactory
++import tools.jackson.databind.deser.std.StdDeserializer
++import tools.jackson.databind.introspect.AnnotatedParameter
++import tools.jackson.databind.type.CollectionType
++import tools.jackson.databind.type.MapType
++import kotlin.reflect.KClass
++import kotlin.reflect.KType
++import kotlin.reflect.KTypeParameter
++import kotlin.reflect.KTypeProjection
++import kotlin.reflect.KVariance
++import kotlin.reflect.full.allSupertypes
++import kotlin.reflect.full.withNullability
++
++/*
++ * [KotlinFeature.StrictNullChecks]: null contents of a container are rejected where the Kotlin type says non-null.
++ *
++ * Whether contents are rejected is decided in one place, by [contentProjection] and [rejectsNull].
++ * The decision has to reach databind through two routes, because databind reads "content nulls"
++ * from the BeanProperty a container deserializer is contextualized with:
++ *
++ * - For the immediate contents, that is the property itself, whose metadata comes from
++ *   `AnnotationIntrospector.findSetterInfo` (see KotlinNamesAnnotationIntrospector).
++ * - For the contents of nested containers, it is a view of the property created by the enclosing container
++ *   deserializer (databind#5742), which no extension point can influence.
++ *   [NestedContentNullChecks] is assigned as the content deserializer of the enclosing container instead,
++ *   and replaces itself with the regular deserializer contextualized with content nulls set to FAIL.
++ *
++ * Nested contents are checked only where the containers are read by the deserializers of databind itself
++ * (see [isContainerDeserializerOfDatabind]). What any other container deserializer does with an assigned
++ * content deserializer, or with the property, is not known: those are read as they are without this feature.
++ */
++
++/** Resolve the element or map value as declared in Kotlin, including reordered type parameters. */
++internal fun KType.contentProjection(type: JavaType): KTypeProjection? {
++    if (type.isArrayType) return arguments.firstOrNull()
++    if (!type.isCollectionLikeType && !type.isMapLikeType) return null
++    val raw = classifier as? KClass<*> ?: return null
++    val target = if (type.isMapLikeType) Map::class else Iterable::class
++    val index = if (type.isMapLikeType) 1 else 0
++    if (raw == target || raw == List::class || raw == Set::class || raw == Collection::class) {
++        return arguments.getOrNull(index)
++    }
++
++    // For Tagged<Tag, E> : ArrayList<E>(), Iterable<E> identifies E as the element.
++    val inherited = raw.allSupertypes.firstOrNull { it.classifier == target }
++        ?.arguments?.getOrNull(index) ?: return null
++    // A fixed element declared in Java has no Kotlin nullability, even if reflection shows String.
++    val parameter = inherited.type?.classifier as? KTypeParameter ?: return inherited.takeIf { raw.java.isKotlinClass() }
++    val actual = arguments.getOrNull(raw.typeParameters.indexOf(parameter)) ?: return null
++    val argument = actual.type ?: return null
++    // A subtype can declare nullable elements even for a non-null argument, e.g. ArrayList<E?>.
++    return if (inherited.type?.isMarkedNullable == true) actual.copy(type = argument.withNullability(true)) else actual
++}
++
++// Preserve the existing immediate-content check for type parameters. At newly checked levels,
++// JavaType cannot distinguish T = String from T = String?, so require a non-null bound.
++internal fun KTypeProjection.rejectsNull(nested: Boolean): Boolean {
++    val content = type ?: return false
++    if (variance == KVariance.IN || content.isMarkedNullable) return false
++    val parameter = content.classifier as? KTypeParameter ?: return true
++    return !nested || parameter.upperBounds.any { !it.isMarkedNullable && it.classifier is KClass<*> }
++}
++
++/**
++ * Whether the deserializer of this container contextualizes a content deserializer assigned to it,
++ * which is what resolves [NestedContentNullChecks]:
++ * true for arrays and the collections/maps of JDK and Kotlin, handled by databind itself.
++ * Deserializers of other containers may use an assigned content deserializer as is (e.g. Guava),
++ * so nothing is assigned to them and their nested contents are left to databind.
++ *
++ * Registered container deserializers are handled separately in [nestedContentNullChecks].
++ */
++private fun JavaType.contextualizesAssignedContentDeserializer(): Boolean = isArrayType ||
++    ((this is CollectionType || this is MapType) &&
++        rawClass.name.let { it.startsWith("java.util.") || it.startsWith("kotlin.collections.") })
++
++/**
++ * The content deserializer to assign to a container declared as [declaredType], and in Kotlin as [kotlinType],
++ * or `null` if nothing is to be assigned: no nested level below its immediate contents rejects null,
++ * or the container is not one to assign a content deserializer to.
++ */
++internal fun JacksonModule.SetupContext.checksFor(
++    config: DeserializationConfig, cache: ReflectionCache, member: AnnotatedParameter, type: JavaType
++): NestedContentNullChecks? {
++    if (type.contentType?.isContainerType != true || type.valueHandler != null || type.contentType.valueHandler != null) return null
++    val parameter = cache.findKotlinParameter(member) ?: return null
++    member.getAnnotation(JsonDeserialize::class.java)?.let {
++        if (it.using != ValueDeserializer.None::class || it.contentUsing != ValueDeserializer.None::class) return null
++    }
++    val factory = (owner as? MapperBuilder<*, *>)?.deserializerFactory() as? BasicDeserializerFactory ?: return null
++    val nested = nestedContentNullChecks(config, factory.factoryConfig, parameter.type, type) ?: return null
++    return NestedContentNullChecks(type, false, nested)
++}
++
++private fun nestedContentNullChecks(
++    config: DeserializationConfig,
++    factory: DeserializerFactoryConfig,
++    kotlinType: KType,
++    declaredType: JavaType
++): NestedContentNullChecks? {
++    // The container databind creates the deserializer for.
++    val type = config.mapAbstractType(declaredType) ?: declaredType
++    if (!type.contextualizesAssignedContentDeserializer()) return null
++    val contentType = type.contentType?.takeIf { it.isContainerType && it.valueHandler == null } ?: return null
++    val projection = kotlinType.contentProjection(type) ?: return null
++    // Nothing is known about what is inside an in/star projection or a type parameter.
++    val contentKotlinType = projection.type
++        ?.takeIf { projection.variance != KVariance.IN && it.classifier is KClass<*> }
++        ?: return null
++
++    val rejectsNull = contentKotlinType.contentProjection(contentType)?.rejectsNull(nested = true) == true
++    val nested = nestedContentNullChecks(config, factory, contentKotlinType, contentType)
++    if (!rejectsNull && nested == null) return null
++
++    // Check registrations before installing a handler. Rebuilding a custom container afterwards
++    // can apply a module's deserializer modifier twice.
++    fun JavaType.hasCustomReader(): Boolean = factory.deserializers().any {
++        it !is KotlinDeserializers && it.hasDeserializerFor(config, rawClass)
++    }
++    if (type.hasCustomReader() || contentType.hasCustomReader()) return null
++
++    // databind applies a content deserializer specified on the class of the container (e.g. by a mix-in)
++    // only while none is assigned, so nothing must be assigned for it to keep working.
++    val classInfo = config.classIntrospectorInstance().introspectClassAnnotations(type)
++    if (config.annotationIntrospector.findDeserializer(config, classInfo).isExplicitDeserializer() ||
++        config.annotationIntrospector.findContentDeserializer(config, classInfo).isExplicitDeserializer()) return null
++
++    // Changing the null metadata can also change the property type seen by a contextual leaf
++    // deserializer (StdDeserializer._contentProperty). Leave custom readers their original property.
++    val leaf = contentType.contentType ?: return null
++    if (!leaf.isContainerType) {
++        if (leaf.valueHandler != null || leaf.hasCustomReader()) return null
++        val leafInfo = config.classIntrospectorInstance().introspectClassAnnotations(leaf)
++        if (config.annotationIntrospector.findDeserializer(config, leafInfo).isExplicitDeserializer()) return null
++    }
++
++    return NestedContentNullChecks(contentType, rejectsNull, nested)
++}
++
++/** The same condition as AnnotationIntrospectorPair applies to tell a specified deserializer from "none". */
++private fun Any?.isExplicitDeserializer(): Boolean = when (this) {
++    null, ValueDeserializer.None::class.java, Void::class.java, Void.TYPE -> false
++    else -> true
++}
++
++/**
++ * Stands in for the deserializer of a nested container (e.g. the `List<Int>` of `List<List<Int>>`)
++ * until the enclosing container deserializer contextualizes it.
++ * [KotlinAnnotationIntrospector.refineDeserializationType] installs it. The regular deserializer of
++ * the nested container reads the values.
++ *
++ * @param type the nested container this stands in for
++ * @param rejectsNullContents whether the contents of [type] are non-null in Kotlin
++ * @param nested stand-in for the contents of [type], if those are containers that need checks as well
++ */
++internal class NestedContentNullChecks(
++    private val type: JavaType,
++    private val rejectsNullContents: Boolean,
++    internal val nested: NestedContentNullChecks?,
++) : StdDeserializer<Any>(type) {
++    override fun createContextual(ctxt: DeserializationContext, property: BeanProperty?): ValueDeserializer<*> {
++        val contextualType = ctxt.contextualType
++
++        // Contextualized for something other than the type this was assigned to,
++        // e.g. as the delegate of a content converter, for the input type of that converter: just resolve that.
++        if (contextualType != null && contextualType != type && contextualType.valueHandler !== this) {
++            return ctxt.findContextualValueDeserializer(contextualType, property)
++        }
++
++        return resolve(ctxt, contextualType?.withValueHandler(null) ?: type, property)
++    }
++
++    private fun resolve(ctxt: DeserializationContext, type: JavaType, property: BeanProperty?): ValueDeserializer<*> {
++        val resolvedType = if (nested != null) type.withContentValueHandler(nested) else type
++        val deserializer = ctxt.findNonContextualValueDeserializer(resolvedType)
++
++        // The property given by the enclosing container is the view for this level, with content nulls resolved
++        // by databind from Config Override and defaults.
++        // As for the immediate contents, the Kotlin type takes precedence over those.
++        // Any other container deserializer may pass the property on to its contents as is, which would reject
++        // null in the level below as well: it is given the property unchanged, i.e. this level is left to databind.
++        val resolvedProperty = when {
++            !rejectsNullContents || !deserializer.isContainerDeserializerOfDatabind() -> property
++            property != null -> FailOnNullContents(property)
++            else -> BeanProperty.Std(PropertyName.NO_NAME, type, null, null, FAIL_ON_NULL_CONTENTS)
++        }
++
++        return ctxt.handleSecondaryContextualization(deserializer, resolvedProperty, resolvedType)
++    }
++
++    // A modifier can replace a standard container with one that doesn't contextualize its contents.
++    // In that case resolve per value, as at the root. The instance is shared across readers.
++    override fun deserialize(p: JsonParser, ctxt: DeserializationContext): Any? =
++        resolve(ctxt, type, null).deserialize(p, ctxt)
++}
++
++/**
++ * Whether this is one of the deserializers databind itself creates for arrays and the collections/maps of JDK.
++ * Those are what the checks of nested contents rely on: they contextualize a content deserializer assigned to them,
++ * and give their contents a view of the property they are contextualized with (databind#5742),
++ * so that content nulls set for one level do not reach the level below.
++ * A deserializer that wraps one of them (e.g. added by a modifier) has to contextualize what it wraps to work at all.
++ */
++private tailrec fun ValueDeserializer<*>.isContainerDeserializerOfDatabind(): Boolean {
++    val delegatee = delegatee ?: return javaClass.name.startsWith("tools.jackson.databind.deser.jdk.")
++    return delegatee.isContainerDeserializerOfDatabind()
++}
++
++/** The given property with content nulls set to FAIL. */
++private class FailOnNullContents(delegate: BeanProperty) : BeanProperty.Delegating(delegate) {
++    private val metadata: PropertyMetadata = delegate.metadata.let { it.withNulls(it.valueNulls, Nulls.FAIL) }
++
++    override fun getMetadata(): PropertyMetadata = metadata
++}
++
++private val FAIL_ON_NULL_CONTENTS: PropertyMetadata = PropertyMetadata.STD_OPTIONAL.withNulls(null, Nulls.FAIL)
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+index 396a1ac..869990b 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+@@ -4,6 +4,7 @@ import com.fasterxml.jackson.annotation.Nulls
+ import tools.jackson.databind.BeanDescription
+ import tools.jackson.databind.DeserializationConfig
+ import tools.jackson.databind.DeserializationContext
++import tools.jackson.databind.JacksonModule
+ import tools.jackson.databind.JavaType
+ import tools.jackson.databind.ValueDeserializer
+ import tools.jackson.databind.deser.SettableBeanProperty
+@@ -12,6 +13,7 @@ import tools.jackson.databind.deser.ValueInstantiators
+ import tools.jackson.databind.deser.bean.PropertyValueBuffer
+ import tools.jackson.databind.deser.std.StdValueInstantiator
+ import tools.jackson.databind.exc.InvalidNullException
++import tools.jackson.databind.introspect.AnnotatedParameter
+ import java.lang.reflect.TypeVariable
+ import kotlin.reflect.KParameter
+ import kotlin.reflect.KType
+@@ -25,6 +27,28 @@ internal class KotlinValueInstantiator(
+     private val nullToEmptyMap: Boolean,
+     private val nullIsSameAsDefault: Boolean
+ ) : StdValueInstantiator(src) {
++    // Databind has already refined creator types and selected all explicitly configured readers.
++    internal fun applyNestedChecks(config: DeserializationConfig, context: JacksonModule.SetupContext) {
++        _constructorArguments?.forEachIndexed { index, prop ->
++            if (prop == null || prop.hasValueDeserializer() || prop.isInjectionOnly || prop.type.contentType?.isContainerType != true) return@forEachIndexed
++            val member = prop.member as? AnnotatedParameter ?: return@forEachIndexed
++            val intr = config.annotationIntrospector
++            if (intr.hasAnySetter(config, member) == true || intr.findDeserializationConverter(config, member) != null) return@forEachIndexed
++            val checks = context.checksFor(config, cache, member, prop.type) ?: return@forEachIndexed
++            _constructorArguments[index] = prop.withValueDeserializer(checks)
++        }
++        if (_delegateCreator?.parameterCount == 1 && _delegateType != null) {
++            context.checksFor(config, cache, _delegateCreator.getParameter(0), _delegateType)?.let {
++                _delegateType = _delegateType.withValueHandler(it)
++            }
++        }
++        if (_arrayDelegateCreator?.parameterCount == 1 && _arrayDelegateType != null) {
++            context.checksFor(config, cache, _arrayDelegateCreator.getParameter(0), _arrayDelegateType)?.let {
++                _arrayDelegateType = _arrayDelegateType.withValueHandler(it)
++            }
++        }
++    }
++
+     private fun JavaType.requireEmptyValue() =
+         (nullToEmptyCollection && this.isCollectionLikeType) || (nullToEmptyMap && this.isMapLikeType)
+ 
+@@ -129,6 +153,7 @@ internal class KotlinInstantiators(
+     private val nullToEmptyCollection: Boolean,
+     private val nullToEmptyMap: Boolean,
+     private val nullIsSameAsDefault: Boolean,
++    private val strictContext: JacksonModule.SetupContext? = null,
+ ) : ValueInstantiators.Base() {
+     override fun modifyValueInstantiator(
+         deserConfig: DeserializationConfig,
+@@ -143,7 +168,7 @@ internal class KotlinInstantiators(
+                     nullToEmptyCollection,
+                     nullToEmptyMap,
+                     nullIsSameAsDefault
+-                )
++                ).also { if (strictContext != null) it.applyNestedChecks(deserConfig, strictContext) }
+             } else {
+                 // TODO: return defaultInstantiator and let default method parameters and nullability go unused?  or die with exception:
+                 throw IllegalStateException("KotlinValueInstantiator requires that the default ValueInstantiator is StdValueInstantiator")

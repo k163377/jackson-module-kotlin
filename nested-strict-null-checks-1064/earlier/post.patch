@@ -1,0 +1,139 @@
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/ContentNullValidator.kt b/src/main/kotlin/tools/jackson/module/kotlin/ContentNullValidator.kt
+new file mode 100644
+index 0000000..8513587
+--- /dev/null
++++ b/src/main/kotlin/tools/jackson/module/kotlin/ContentNullValidator.kt
+@@ -0,0 +1,44 @@
++package tools.jackson.module.kotlin
++
++import kotlin.reflect.KClass
++import kotlin.reflect.KType
++import kotlin.reflect.KVariance
++
++/**
++ * Alternative for comparison: checks a deserialized creator argument after the fact, at every nesting level.
++ * Built once per creator parameter.
++ */
++internal class ContentNullValidator private constructor(
++    private val rejectsNull: Boolean,
++    private val nested: ContentNullValidator?,
++) {
++    /** Whether [value] holds a null where the Kotlin type says non-null. */
++    fun violates(value: Any): Boolean {
++        when (value) {
++            is Map<*, *> -> for (e in value.values) if (violatesElement(e)) return true
++            is Iterable<*> -> for (e in value) if (violatesElement(e)) return true
++            is Array<*> -> for (e in value) if (violatesElement(e)) return true
++        }
++        return false
++    }
++
++    private fun violatesElement(element: Any?): Boolean =
++        if (element == null) rejectsNull else nested != null && nested.violates(element)
++
++    companion object {
++        fun of(type: KType): ContentNullValidator? {
++            val javaClass = (type.classifier as? KClass<*>)?.java ?: return null
++            val projection = when {
++                javaClass.isArray || Iterable::class.java.isAssignableFrom(javaClass) -> type.arguments.getOrNull(0)
++                Map::class.java.isAssignableFrom(javaClass) -> type.arguments.getOrNull(1)
++                else -> null
++            } ?: return null
++            if (projection.variance == KVariance.IN) return null
++            val contentType = projection.type ?: return null
++
++            val rejectsNull = !contentType.isMarkedNullable
++            val nested = of(contentType)
++            return if (rejectsNull || nested != null) ContentNullValidator(rejectsNull, nested) else null
++        }
++    }
++}
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+index 02968be..1526322 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+@@ -73,7 +73,7 @@ class KotlinModule private constructor(
+ 
+         val cache = ReflectionCache(reflectionCacheSize)
+ 
+-        context.addValueInstantiators(KotlinInstantiators(cache, nullToEmptyCollection, nullToEmptyMap, nullIsSameAsDefault))
++        context.addValueInstantiators(KotlinInstantiators(cache, nullToEmptyCollection, nullToEmptyMap, nullIsSameAsDefault, strictNullChecks))
+ 
+         if (singletonSupport) {
+             // [module-kotlin#225]: keep Kotlin singletons as singletons
+@@ -88,7 +88,7 @@ class KotlinModule private constructor(
+                 nullToEmptyCollection = nullToEmptyCollection,
+                 nullToEmptyMap = nullToEmptyMap,
+                 nullIsSameAsDefault = nullIsSameAsDefault,
+-                strictNullChecks = strictNullChecks,
++                strictNullChecks = false, // alternative: checked after the fact by KotlinValueInstantiator
+                 kotlinPropertyNameAsImplicitName = kotlinPropertyNameAsImplicitName
+             )
+         )
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+index 3c15fe3..aa9c108 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+@@ -22,13 +22,17 @@ internal class KotlinValueInstantiator(
+     private val cache: ReflectionCache,
+     private val nullToEmptyCollection: Boolean,
+     private val nullToEmptyMap: Boolean,
+-    private val nullIsSameAsDefault: Boolean
++    private val nullIsSameAsDefault: Boolean,
++    private val strictNullChecks: Boolean = false
+ ) : StdValueInstantiator(src) {
+     private fun JavaType.requireEmptyValue() =
+         (nullToEmptyCollection && this.isCollectionLikeType) || (nullToEmptyMap && this.isMapLikeType)
+ 
+     private fun KType.isGenericTypeVar() = javaType is TypeVariable<*>
+ 
++    @Volatile
++    private var validators: Array<ContentNullValidator?>? = null
++
+     // If the argument is a value class that wraps nullable and non-null,
+     // and the input is explicit null, the value class is instantiated with null as input.
+     private fun requireValueClassSpecialNullValue(
+@@ -50,6 +54,11 @@ internal class KotlinValueInstantiator(
+             ?: return super.createFromObjectWith(ctxt, props, buffer)
+ 
+         val bucket = valueCreator.generateBucket()
++        val validators = if (strictNullChecks) {
++            validators ?: valueCreator.valueParameters.map { ContentNullValidator.of(it.type) }.toTypedArray().also { validators = it }
++        } else {
++            null
++        }
+ 
+         valueCreator.valueParameters.forEachIndexed { idx, paramDef ->
+             val jsonProp = props[idx]
+@@ -103,6 +112,13 @@ internal class KotlinValueInstantiator(
+                 }
+             }
+ 
++            if (paramVal != null && validators != null) {
++                val validator = validators[idx]
++                if (validator != null && jsonProp.metadata.contentNulls == null && validator.violates(paramVal)) {
++                    throw InvalidNullException.from(ctxt, jsonProp.fullName, jsonProp.type).wrapWithPath(this.valueClass, jsonProp.name)
++                }
++            }
++
+             bucket[paramDef] = paramVal
+         }
+ 
+@@ -119,6 +135,7 @@ internal class KotlinInstantiators(
+     private val nullToEmptyCollection: Boolean,
+     private val nullToEmptyMap: Boolean,
+     private val nullIsSameAsDefault: Boolean,
++    private val strictNullChecks: Boolean = false,
+ ) : ValueInstantiators.Base() {
+     override fun modifyValueInstantiator(
+         deserConfig: DeserializationConfig,
+@@ -132,7 +149,8 @@ internal class KotlinInstantiators(
+                     cache,
+                     nullToEmptyCollection,
+                     nullToEmptyMap,
+-                    nullIsSameAsDefault
++                    nullIsSameAsDefault,
++                    strictNullChecks
+                 )
+             } else {
+                 // TODO: return defaultInstantiator and let default method parameters and nullability go unused?  or die with exception:

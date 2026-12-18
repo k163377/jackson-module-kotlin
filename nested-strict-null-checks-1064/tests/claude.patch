@@ -1,0 +1,979 @@
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/NestedStrictNullChecksInternalsTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/NestedStrictNullChecksInternalsTest.kt
+new file mode 100644
+index 00000000..363ab180
+--- /dev/null
++++ b/src/test/kotlin/tools/jackson/module/kotlin/NestedStrictNullChecksInternalsTest.kt
+@@ -0,0 +1,537 @@
++package tools.jackson.module.kotlin
++
++import com.fasterxml.jackson.annotation.JsonSetter
++import com.fasterxml.jackson.annotation.Nulls
++import tools.jackson.core.JsonParser
++import tools.jackson.core.JsonToken
++import tools.jackson.core.Version
++import tools.jackson.databind.BeanDescription
++import tools.jackson.databind.DeserializationConfig
++import tools.jackson.databind.BeanProperty
++import tools.jackson.databind.DeserializationContext
++import tools.jackson.databind.DeserializationFeature
++import tools.jackson.databind.JacksonModule
++import tools.jackson.databind.ValueDeserializer
++import tools.jackson.databind.annotation.JsonDeserialize
++import tools.jackson.databind.cfg.MapperConfig
++import tools.jackson.databind.deser.Deserializers
++import tools.jackson.databind.deser.ValueDeserializerModifier
++import tools.jackson.databind.deser.bean.BeanDeserializerBase
++import tools.jackson.databind.deser.impl.NullsFailProvider
++import tools.jackson.databind.deser.jdk.CollectionDeserializer
++import tools.jackson.databind.deser.jdk.MapDeserializer
++import tools.jackson.databind.deser.jdk.ObjectArrayDeserializer
++import tools.jackson.databind.deser.std.ContainerDeserializerBase
++import tools.jackson.databind.deser.std.DelegatingDeserializer
++import tools.jackson.databind.deser.std.StdDeserializer
++import tools.jackson.databind.exc.InvalidNullException
++import tools.jackson.databind.introspect.Annotated
++import tools.jackson.databind.introspect.NopAnnotationIntrospector
++import tools.jackson.databind.json.JsonMapper
++import tools.jackson.databind.jsontype.TypeDeserializer
++import tools.jackson.databind.module.SimpleModule
++import tools.jackson.databind.type.ArrayType
++import tools.jackson.databind.type.CollectionType
++import tools.jackson.databind.type.MapType
++import java.util.LinkedList
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertFailsWith
++import kotlin.test.assertIs
++import kotlin.test.assertIsNot
++import kotlin.test.assertNotNull
++import kotlin.test.assertNull
++import kotlin.test.assertTrue
++
++/**
++ * Checks the shape of the resolved deserializer chain: the placeholder must not remain at deserialization time,
++ * and the regular databind deserializers must carry the content null providers derived from the Kotlin type.
++ */
++class NestedStrictNullChecksInternalsTest {
++    private class ProbeMapper(builder: Builder) : JsonMapper(builder) {
++        fun context(): DeserializationContext = _deserializationContext()
++    }
++
++    private val mapper = ProbeMapper(JsonMapper.builder().addModule(kotlinModule()))
++
++    private fun DeserializationContext.propertyDeserializer(bean: Class<*>, name: String): ValueDeserializer<*> {
++        val beanDeserializer = findRootValueDeserializer(constructType(bean)) as BeanDeserializerBase
++        val property = beanDeserializer.properties().asSequence().first { it.name == name }
++        return assertNotNull(property.valueDeserializer)
++    }
++
++    private val nullProviderField = ContainerDeserializerBase::class.java.getDeclaredField("_nullProvider").apply { isAccessible = true }
++    private fun ValueDeserializer<*>.nullProvider(): Any? = nullProviderField.get(this)
++
++    data class ListOfList(val values: List<List<Int>>)
++    data class ListOfNullableList(val values: List<List<Int?>>)
++    data class MapOfArray(val values: Map<String, Array<Int>>)
++    data class ThreeLevels(val values: List<List<List<Int>>>)
++
++    @Test
++    fun placeholderDoesNotRemainAndInnerProviderIsFail() {
++        val outer = mapper.context().propertyDeserializer(ListOfList::class.java, "values")
++        assertIs<CollectionDeserializer>(outer)
++        assertIs<NullsFailProvider>(outer.nullProvider())
++
++        val inner = outer.contentDeserializer
++        assertIs<CollectionDeserializer>(inner)
++        assertIsNot<NestedContentNullChecks>(inner)
++        assertIs<NullsFailProvider>(inner.nullProvider())
++        // the placeholder is not even left in the type of the resolved deserializer
++        assertNull(inner.valueType.contentType.valueHandler)
++    }
++
++    @Test
++    fun nullableInnerContentsGetDefaultProvider() {
++        val outer = mapper.context().propertyDeserializer(ListOfNullableList::class.java, "values")
++        assertIs<CollectionDeserializer>(outer)
++        assertIs<NullsFailProvider>(outer.nullProvider())
++
++        val inner = outer.contentDeserializer
++        assertIs<CollectionDeserializer>(inner)
++        assertIsNot<NullsFailProvider>(inner.nullProvider())
++    }
++
++    @Test
++    fun mapOfArray() {
++        val outer = mapper.context().propertyDeserializer(MapOfArray::class.java, "values")
++        assertIs<MapDeserializer>(outer)
++        assertIs<NullsFailProvider>(outer.nullProvider())
++
++        val inner = outer.contentDeserializer
++        assertIs<ObjectArrayDeserializer>(inner)
++        assertIs<NullsFailProvider>(inner.nullProvider())
++    }
++
++    @Test
++    fun threeLevels() {
++        val level1 = mapper.context().propertyDeserializer(ThreeLevels::class.java, "values")
++        val level2 = assertIs<CollectionDeserializer>(level1).contentDeserializer
++        val level3 = assertIs<CollectionDeserializer>(level2).contentDeserializer
++        assertIs<CollectionDeserializer>(level3)
++        assertIs<NullsFailProvider>(level1.nullProvider())
++        assertIs<NullsFailProvider>(level2.nullProvider())
++        assertIs<NullsFailProvider>(level3.nullProvider())
++    }
++
++    // --- interplay with other content handlers ---
++
++    class NullTolerantIntListDeserializer : StdDeserializer<List<Int?>>(List::class.java) {
++        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): List<Int?> {
++            val result = ArrayList<Int?>()
++            while (p.nextToken() != JsonToken.END_ARRAY) {
++                result.add(if (p.currentToken() == JsonToken.VALUE_NULL) null else p.intValue)
++            }
++            return result
++        }
++    }
++
++    data class ExplicitContentUsing(
++        @param:JsonDeserialize(contentUsing = NullTolerantIntListDeserializer::class)
++        val values: List<List<Int>>,
++    )
++
++    @Test
++    fun explicitContentUsingTakesPrecedence() {
++        // The user-specified content deserializer governs the nested level entirely.
++        val value = mapper.readValue<ExplicitContentUsing>("""{"values":[[1,null]]}""")
++        assertEquals(listOf(listOf(1, null)), value.values)
++        // ... while the immediate contents are still checked
++        assertFailsWith<InvalidNullException> { mapper.readValue<ExplicitContentUsing>("""{"values":[null]}""") }
++    }
++
++    /** Replaces whatever it is asked to read with a marker, so that it is visible whether it was used. */
++    class MarkerListDeserializer : StdDeserializer<List<Int>>(List::class.java) {
++        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): List<Int> {
++            p.skipChildren()
++            return listOf(-1)
++        }
++    }
++
++    @JsonDeserialize(contentUsing = MarkerListDeserializer::class)
++    abstract class ContentUsingMixIn
++
++    // databind applies a content deserializer specified on the class of a container only while none is assigned.
++    @Test
++    fun contentDeserializerSpecifiedOnTheContainerClassIsKept() {
++        val mixedIn = JsonMapper.builder()
++            .addModule(kotlinModule())
++            .addMixIn(List::class.java, ContentUsingMixIn::class.java)
++            .build()
++
++        assertEquals(listOf(listOf(-1)), mixedIn.readValue<ListOfList>("""{"values":[[1]]}""").values)
++        assertEquals(listOf(listOf(-1)), mixedIn.readValue<ListOfList>("""{"values":[[null]]}""").values)
++        assertFailsWith<InvalidNullException> { mixedIn.readValue<ListOfList>("""{"values":[null]}""") }
++    }
++
++    @Target(AnnotationTarget.VALUE_PARAMETER)
++    @Retention(AnnotationRetention.RUNTIME)
++    annotation class MarkedContent
++
++    private class MarkedContentIntrospector : NopAnnotationIntrospector() {
++        override fun version(): Version = Version.unknownVersion()
++        override fun findContentDeserializer(config: MapperConfig<*>, a: Annotated): Any? =
++            if (a.hasAnnotation(MarkedContent::class.java)) MarkerListDeserializer::class.java else null
++    }
++
++    private class AppendingModule : JacksonModule() {
++        override fun getModuleName(): String = "AppendingModule"
++        override fun version(): Version = Version.unknownVersion()
++        override fun setupModule(context: SetupContext) {
++            context.appendAnnotationIntrospector(MarkedContentIntrospector())
++        }
++    }
++
++    data class MarkedListOfList(@param:MarkedContent val values: List<List<Int>>)
++
++    // The stand-in is only a default: it does not hide what an introspector of lower priority specifies.
++    @Test
++    fun contentDeserializerFromLowerPriorityIntrospectorIsKept() {
++        val custom = JsonMapper.builder().addModule(kotlinModule()).addModule(AppendingModule()).build()
++
++        assertEquals(listOf(listOf(-1)), custom.readValue<MarkedListOfList>("""{"values":[[1]]}""").values)
++        assertEquals(listOf(listOf(-1)), custom.readValue<MarkedListOfList>("""{"values":[[null]]}""").values)
++        // Parameters the other introspector says nothing about are checked as usual.
++        assertFailsWith<InvalidNullException> { custom.readValue<ListOfList>("""{"values":[[null]]}""") }
++    }
++
++    // --- container deserializers other than those of databind ---
++
++    /**
++     * Behaves as the container deserializers of other libraries (e.g. Guava) do:
++     * resolves the content deserializer with the property as is if none is assigned,
++     * and uses an assigned one without contextualizing it.
++     */
++    private class OtherLinkedListDeserializer(
++        private val type: CollectionType,
++        val elementDeserializer: ValueDeserializer<*>?,
++    ) : StdDeserializer<LinkedList<Any?>>(type) {
++        override fun createContextual(ctxt: DeserializationContext, property: BeanProperty?): ValueDeserializer<*> =
++            if (elementDeserializer != null) this
++            else OtherLinkedListDeserializer(type, ctxt.findContextualValueDeserializer(type.contentType, property))
++
++        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): LinkedList<Any?> {
++            val result = LinkedList<Any?>()
++            while (p.nextToken() != JsonToken.END_ARRAY) {
++                result.add(if (p.currentToken() == JsonToken.VALUE_NULL) null else elementDeserializer!!.deserialize(p, ctxt))
++            }
++            return result
++        }
++    }
++
++    private object LinkedListModule : JacksonModule() {
++        override fun getModuleName(): String = "LinkedListModule"
++        override fun version(): Version = Version.unknownVersion()
++        override fun setupModule(context: SetupContext) {
++            context.addDeserializers(object : Deserializers.Base() {
++                override fun hasDeserializerFor(config: DeserializationConfig, valueType: Class<*>): Boolean =
++                    valueType == LinkedList::class.java
++
++                override fun findCollectionDeserializer(
++                    type: CollectionType,
++                    config: DeserializationConfig,
++                    beanDescRef: BeanDescription.Supplier,
++                    elementTypeDeserializer: TypeDeserializer?,
++                    elementDeserializer: ValueDeserializer<*>?,
++                ): ValueDeserializer<*>? = type.rawClass.takeIf { it == LinkedList::class.java }
++                    ?.let { OtherLinkedListDeserializer(type, elementDeserializer) }
++            })
++        }
++    }
++
++    /** Captures the name of the property it is contextualized with. */
++    @JsonDeserialize(using = NamedDeserializer::class)
++    data class Named(val property: String?)
++
++    class NamedDeserializer(private val property: String? = null) : StdDeserializer<Named>(Named::class.java) {
++        override fun createContextual(ctxt: DeserializationContext, property: BeanProperty?): ValueDeserializer<*> =
++            NamedDeserializer(property?.name)
++
++        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): Named {
++            p.skipChildren()
++            return Named(property)
++        }
++    }
++
++    data class LinkedNested(val values: LinkedList<List<Int>>)
++    data class LinkedNamed(val values: LinkedList<List<Named>>)
++    data class ListOfLinkedNullable(val values: List<LinkedList<List<Int?>>>)
++
++    // Such a deserializer would use the stand-in as is, and the property would not reach the nested contents:
++    // it is replaced by the one created when nothing is assigned, which resolves its contents itself.
++    @Test
++    fun standInIsTakenBackFromOtherContainerDeserializers() {
++        val custom = ProbeMapper(JsonMapper.builder().addModule(kotlinModule()).addModule(LinkedListModule))
++
++        val outer = custom.context().propertyDeserializer(LinkedNested::class.java, "values")
++        assertIs<CollectionDeserializer>(assertIs<OtherLinkedListDeserializer>(outer).elementDeserializer)
++
++        assertEquals(listOf(listOf(1), listOf(2, 3)), custom.readValue<LinkedNested>("""{"values":[[1],[2,3]]}""").values)
++        assertEquals("values", custom.readValue<LinkedNamed>("""{"values":[[{}]]}""").values[0][0].property)
++    }
++
++    // The property is passed on by such a deserializer to its contents as is.
++    // Content nulls set for its level would reject null in the level below as well, so they are not set.
++    @Test
++    fun levelReadByAnotherContainerDeserializerIsLeftToDatabind() {
++        val custom = JsonMapper.builder().addModule(kotlinModule()).addModule(LinkedListModule).build()
++
++        assertEquals<Any?>(
++            listOf(listOf(listOf(null))),
++            custom.readValue<ListOfLinkedNullable>("""{"values":[[[null]]]}""").values,
++        )
++        assertFailsWith<InvalidNullException> { custom.readValue<ListOfLinkedNullable>("""{"values":[null]}""") }
++    }
++
++    // --- fallback, should the stand-in be used without being contextualized anyway ---
++
++    private class NonContextualizingLinkedListDeserializer(
++        type: CollectionType,
++        private val elementDeserializer: ValueDeserializer<*>?,
++    ) : StdDeserializer<LinkedList<Any?>>(type) {
++        private val contentType = type.contentType
++
++        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): LinkedList<Any?> {
++            val result = LinkedList<Any?>()
++            val deser = elementDeserializer ?: ctxt.findRootValueDeserializer(contentType)
++            while (p.nextToken() != JsonToken.END_ARRAY) {
++                result.add(if (p.currentToken() == JsonToken.VALUE_NULL) null else deser.deserialize(p, ctxt))
++            }
++            return result
++        }
++    }
++
++    /**
++     * Replaces the deserializer of LinkedList with one that takes the content deserializer from the type.
++     * A modifier is applied after those registered later, so this has to be registered before the Kotlin module
++     * for the replacement not to be seen by it.
++     */
++    private object ReplacingModule : JacksonModule() {
++        override fun getModuleName(): String = "ReplacingModule"
++        override fun version(): Version = Version.unknownVersion()
++        override fun setupModule(context: SetupContext) {
++            context.addDeserializerModifier(object : ValueDeserializerModifier() {
++                override fun modifyCollectionDeserializer(
++                    config: DeserializationConfig,
++                    type: CollectionType,
++                    beanDescRef: BeanDescription.Supplier,
++                    deserializer: ValueDeserializer<*>,
++                ): ValueDeserializer<*> = if (type.rawClass == LinkedList::class.java) {
++                    NonContextualizingLinkedListDeserializer(type, type.contentType.valueHandler as ValueDeserializer<*>?)
++                } else {
++                    deserializer
++                }
++            })
++        }
++    }
++
++    data class LinkedNullableNested(val values: LinkedList<List<Int?>>)
++
++    @Test
++    fun checksAreKeptWhenTheStandInIsNotContextualized() {
++        val custom = JsonMapper.builder().addModule(ReplacingModule).addModule(kotlinModule()).build()
++        val value = custom.readValue<LinkedNested>("""{"values":[[1],[2,3]]}""")
++        assertEquals(listOf(listOf(1), listOf(2, 3)), value.values)
++        // The stand-in is used as is by the custom deserializer, and still applies the check.
++        assertFailsWith<InvalidNullException> { custom.readValue<LinkedNested>("""{"values":[[null]]}""") }
++        assertEquals<Any?>(
++            listOf(listOf(null)),
++            custom.readValue<LinkedNullableNested>("""{"values":[[null]]}""").values.map { it.toList() },
++        )
++    }
++
++    /** Captures an attribute of the reader at the time it is contextualized. */
++    @JsonDeserialize(using = TagDeserializer::class)
++    data class Tag(val value: String?)
++
++    class TagDeserializer(private val tag: String? = null) : StdDeserializer<Tag>(Tag::class.java) {
++        override fun createContextual(ctxt: DeserializationContext, property: BeanProperty?): ValueDeserializer<*> =
++            TagDeserializer(ctxt.getAttribute("tag") as String?)
++
++        override fun deserialize(p: JsonParser, ctxt: DeserializationContext): Tag {
++            p.skipChildren()
++            return Tag(tag)
++        }
++    }
++
++    data class LinkedTags(val values: LinkedList<List<Tag>>)
++
++    // The stand-in is shared by every read: what is resolved for one reader must not be kept for another.
++    @Test
++    fun nothingIsKeptBetweenReadsWhenTheStandInIsNotContextualized() {
++        val custom = JsonMapper.builder().addModule(ReplacingModule).addModule(kotlinModule()).build()
++        val a = custom.readerFor(LinkedTags::class.java).withAttribute("tag", "A")
++        val b = custom.readerFor(LinkedTags::class.java).withAttribute("tag", "B")
++        val json = """{"values":[[{}]]}"""
++
++        assertEquals("A", a.readValue<LinkedTags>(json).values[0][0].value)
++        assertEquals("B", b.readValue<LinkedTags>(json).values[0][0].value)
++        assertEquals("A", a.readValue<LinkedTags>(json).values[0][0].value)
++    }
++
++    // --- the feature only rejects: an input it does not reject is read exactly as with the feature disabled ---
++
++    private class Wrapping(delegatee: ValueDeserializer<*>) : DelegatingDeserializer(delegatee) {
++        override fun newDelegatingInstance(newDelegatee: ValueDeserializer<*>): ValueDeserializer<*> = Wrapping(newDelegatee)
++    }
++
++    private class WrappingModule : JacksonModule() {
++        override fun getModuleName(): String = "WrappingModule"
++        override fun version(): Version = Version.unknownVersion()
++        override fun setupModule(context: SetupContext) {
++            context.addDeserializerModifier(object : ValueDeserializerModifier() {
++                override fun modifyArrayDeserializer(
++                    config: DeserializationConfig,
++                    valueType: ArrayType,
++                    beanDescRef: BeanDescription.Supplier,
++                    deserializer: ValueDeserializer<*>,
++                ): ValueDeserializer<*> = Wrapping(deserializer)
++
++                override fun modifyCollectionDeserializer(
++                    config: DeserializationConfig,
++                    type: CollectionType,
++                    beanDescRef: BeanDescription.Supplier,
++                    deserializer: ValueDeserializer<*>,
++                ): ValueDeserializer<*> = Wrapping(deserializer)
++
++                override fun modifyMapDeserializer(
++                    config: DeserializationConfig,
++                    type: MapType,
++                    beanDescRef: BeanDescription.Supplier,
++                    deserializer: ValueDeserializer<*>,
++                ): ValueDeserializer<*> = Wrapping(deserializer)
++            })
++        }
++    }
++
++    data class NullableLeaf(val values: List<List<Int?>>)
++    data class NullableInner(val values: List<List<Int>?>)
++    data class MapOfList(val values: Map<String, List<String>>)
++    data class ListOfMap(val values: List<Map<String, Any>>)
++    class ArrayOfList(val values: Array<List<Int>>)
++    data class Explicit(
++        @param:JsonDeserialize(contentUsing = NullTolerantIntListDeserializer::class)
++        val values: List<List<Int>>,
++    )
++
++    private fun mappers(strictNullChecks: Boolean): Map<String, JsonMapper> {
++        fun builder() = JsonMapper.builder().addModule(kotlinModule { configure(KotlinFeature.StrictNullChecks, strictNullChecks) })
++
++        return mapOf(
++            "default" to builder().build(),
++            "content nulls skipped by default" to builder().changeDefaultNullHandling { it.withContentNulls(Nulls.SKIP) }.build(),
++            "content nulls of List skipped" to builder()
++                .withConfigOverride(List::class.java) { it.setNullHandling(JsonSetter.Value.forContentNulls(Nulls.SKIP)) }
++                .build(),
++            "List mapped to LinkedList" to builder()
++                .addModule(SimpleModule().addAbstractTypeMapping(List::class.java, LinkedList::class.java))
++                .build(),
++            "content deserializer mixed in to List" to builder().addMixIn(List::class.java, ContentUsingMixIn::class.java).build(),
++            "introspector of lower priority" to builder().addModule(AppendingModule()).build(),
++            "containers wrapped by a modifier" to builder().addModule(WrappingModule()).build(),
++            "LinkedList read by another deserializer" to builder().addModule(LinkedListModule).build(),
++            "LinkedList read by another deserializer, wrapped" to builder().addModule(LinkedListModule).addModule(WrappingModule()).build(),
++            "single value as array" to builder().enable(DeserializationFeature.ACCEPT_SINGLE_VALUE_AS_ARRAY).build(),
++        )
++    }
++
++    @Test
++    fun inputsThatAreNotRejectedAreReadAsWithTheFeatureDisabled() {
++        val inputs: List<Pair<Class<*>, List<String>>> = listOf(
++            ListOfList::class.java to listOf("""{"values":[[1],[2,3]]}""", """{"values":[[1,null]]}""", """{"values":[null]}""", """{"values":[]}"""),
++            NullableLeaf::class.java to listOf("""{"values":[[1,null]]}""", """{"values":[null]}"""),
++            NullableInner::class.java to listOf("""{"values":[[1],null]}""", """{"values":[[null]]}"""),
++            ThreeLevels::class.java to listOf("""{"values":[[[1]]]}""", """{"values":[[[null]]]}""", """{"values":[[null]]}"""),
++            MapOfList::class.java to listOf("""{"values":{"a":["x"]}}""", """{"values":{"a":[null]}}""", """{"values":{"a":null}}"""),
++            ListOfMap::class.java to listOf("""{"values":[{"a":1}]}""", """{"values":[{"a":null}]}""", """{"values":[null]}"""),
++            MapOfArray::class.java to listOf("""{"values":{"a":[1]}}""", """{"values":{"a":[null]}}"""),
++            ArrayOfList::class.java to listOf("""{"values":[[1]]}""", """{"values":[[null]]}"""),
++            SkipAnnotated::class.java to listOf("""{"values":[[1],null]}""", """{"values":[[null]]}"""),
++            Explicit::class.java to listOf("""{"values":[[1,null]]}""", """{"values":[null]}"""),
++            MarkedListOfList::class.java to listOf("""{"values":[[1]]}""", """{"values":[[null]]}"""),
++            LinkedNested::class.java to listOf("""{"values":[[1],[2,3]]}""", """{"values":[[null]]}"""),
++            LinkedNamed::class.java to listOf("""{"values":[[{}]]}"""),
++            ListOfLinkedNullable::class.java to listOf("""{"values":[[[1]]]}""", """{"values":[[[null]]]}""", """{"values":[[null]]}"""),
++            Flat::class.java to listOf("""{"values":[1]}""", """{"values":[null]}"""),
++        )
++        val plain = JsonMapper.builder().addModule(kotlinModule()).build()
++        fun read(mapper: JsonMapper, json: String, type: Class<*>): Result<String> =
++            runCatching { plain.writeValueAsString(mapper.readValue(json, type)) }
++
++        val enabled = mappers(strictNullChecks = true)
++        val disabled = mappers(strictNullChecks = false)
++        var compared = 0
++
++        for ((name, mapper) in enabled) {
++            for ((type, jsons) in inputs) {
++                for (json in jsons) {
++                    val actual = read(mapper, json, type)
++                    if (actual.exceptionOrNull() is InvalidNullException) continue
++
++                    val expected = read(disabled.getValue(name), json, type)
++                    assertEquals(
++                        expected.map { it }.getOrElse { it.javaClass.name },
++                        actual.getOrElse { it.javaClass.name },
++                        "$name, ${type.simpleName}, $json",
++                    )
++                    compared++
++                }
++            }
++        }
++        // Guards against everything being rejected.
++        assertTrue(compared > 100, "compared: $compared")
++    }
++
++    // --- sanity: nothing assigned when not needed ---
++
++    data class Flat(val values: List<Int>)
++    data class NothingToCheckBelow(val values: List<List<Int?>>, val maps: List<Map<String, Any?>>?)
++    data class SkipAnnotated(@param:JsonSetter(contentNulls = Nulls.SKIP) val values: List<List<Int>>)
++
++    @Test
++    fun flatPropertyHasNoContentHandler() {
++        val outer = mapper.context().propertyDeserializer(Flat::class.java, "values")
++        assertNull(assertIs<ContainerDeserializerBase<*>>(outer).valueType.contentType.valueHandler)
++    }
++
++    @Test
++    fun nothingIsAssignedWhenNoNestedLevelRejectsNull() {
++        for (name in listOf("values", "maps")) {
++            val outer = mapper.context().propertyDeserializer(NothingToCheckBelow::class.java, name)
++            assertNull(assertIs<ContainerDeserializerBase<*>>(outer).valueType.contentType.valueHandler)
++        }
++    }
++
++    @Test
++    fun explicitOuterAnnotationDoesNotDisableInnerInference() {
++        val outer = mapper.context().propertyDeserializer(SkipAnnotated::class.java, "values")
++        assertIsNot<NullsFailProvider>(assertIs<CollectionDeserializer>(outer).nullProvider())
++        assertIs<NullsFailProvider>(outer.contentDeserializer.nullProvider())
++    }
++
++    class OwnList<E> : ArrayList<E>()
++
++    data class RefinedToOwnList(
++        @param:JsonDeserialize(`as` = OwnList::class)
++        val values: List<List<Int>>,
++    )
++
++    // What decides is the container that is actually deserialized, not the declared one.
++    @Test
++    fun nothingIsAssignedWhenTheRefinedContainerIsNotHandledByDatabindItself() {
++        val outer = mapper.context().propertyDeserializer(RefinedToOwnList::class.java, "values")
++        assertNull(assertIs<ContainerDeserializerBase<*>>(outer).valueType.contentType.valueHandler)
++        assertIs<OwnList<*>>(mapper.readValue<RefinedToOwnList>("""{"values":[[1]]}""").values)
++    }
++
++    @Test
++    fun usedMapperRemainsSerializable() {
++        val used = JsonMapper.builder().addModule(kotlinModule()).build()
++        assertEquals(ListOfList(listOf(listOf(1))), used.readValue<ListOfList>("""{"values":[[1]]}"""))
++
++        val restored = jdkDeserialize<JsonMapper>(jdkSerialize(used))
++        assertEquals(ListOfList(listOf(listOf(1))), restored.readValue<ListOfList>("""{"values":[[1]]}"""))
++        assertFailsWith<InvalidNullException> { restored.readValue<ListOfList>("""{"values":[[null]]}""") }
++    }
++}
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/github/GitHub1064.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/github/GitHub1064.kt
+new file mode 100644
+index 00000000..b946e1d3
+--- /dev/null
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/github/GitHub1064.kt
+@@ -0,0 +1,430 @@
++package tools.jackson.module.kotlin.test.github
++
++import com.fasterxml.jackson.annotation.JsonAnySetter
++import com.fasterxml.jackson.annotation.JsonSetter
++import com.fasterxml.jackson.annotation.JsonSubTypes
++import com.fasterxml.jackson.annotation.JsonTypeInfo
++import com.fasterxml.jackson.annotation.Nulls
++import org.junit.jupiter.api.Nested
++import tools.jackson.databind.DefaultTyping
++import tools.jackson.databind.DeserializationFeature
++import tools.jackson.databind.annotation.JsonDeserialize
++import tools.jackson.databind.jsontype.BasicPolymorphicTypeValidator
++import tools.jackson.databind.util.StdConverter
++import tools.jackson.databind.exc.InvalidNullException
++import tools.jackson.databind.exc.MismatchedInputException
++import tools.jackson.module.kotlin.KotlinFeature
++import tools.jackson.module.kotlin.jsonMapper
++import tools.jackson.module.kotlin.kotlinModule
++import tools.jackson.module.kotlin.readValue
++import kotlin.test.Test
++import kotlin.test.assertContentEquals
++import kotlin.test.assertEquals
++import kotlin.test.assertFailsWith
++
++class GitHub1064 {
++    private val mapper = jsonMapper { addModule(kotlinModule()) }
++
++    // Cases from the report: nullable contents of a nested container must be accepted.
++    private data class Response(
++        val unwrapped: List<Map<String, Any?>>?,
++        val wrapped: Map<String, List<Map<String, Any?>>>?,
++        val plain: Map<String, Any?>?,
++    )
++
++    @Nested
++    inner class Report {
++        @Test
++        fun nullableMapValueInList() {
++            val value = mapper.readValue<Response>("""{"unwrapped":[{"target":null}]}""")
++            assertEquals(listOf(mapOf("target" to null)), value.unwrapped)
++        }
++
++        @Test
++        fun nullableMapValueInWrappedList() {
++            val value = mapper.readValue<Response>("""{"wrapped":{"source":[{"target":null}]}}""")
++            assertEquals(mapOf("source" to listOf(mapOf("target" to null))), value.wrapped)
++        }
++
++        @Test
++        fun nullableMapValue() {
++            val value = mapper.readValue<Response>("""{"plain":{"target":null}}""")
++            assertEquals(mapOf("target" to null), value.plain)
++        }
++
++        @Test
++        fun nonNullMapInList() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<Response>("""{"unwrapped":[null]}""") }
++        }
++
++        @Test
++        fun nonNullListInWrappedMap() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<Response>("""{"wrapped":{"source":null}}""") }
++            assertFailsWith<InvalidNullException> { mapper.readValue<Response>("""{"wrapped":{"source":[null]}}""") }
++        }
++    }
++
++    private data class NonNullMapValues(val values: List<Map<String, Any>>)
++    private data class NullableListValues(val values: List<List<Int?>>)
++    private data class NonNullListValues(val values: List<List<Int>>)
++    private data class NullableInnerList(val values: List<List<Int>?>)
++    private data class ThreeLevels(val values: List<List<List<Int>>>)
++    private data class ThreeLevelsNullableLeaf(val values: List<List<List<Int?>>>)
++    private data class MapOfList(val values: Map<String, List<Int>>)
++    private data class MapOfNullableList(val values: Map<String, List<Int?>>)
++    private data class MapOfMap(val values: Map<String, Map<String, Int>>)
++    private data class MapOfNullableMap(val values: Map<String, Map<String, Int?>>)
++    private data class SetOfList(val values: Set<List<Int>>)
++    private data class MutableNested(val values: MutableList<MutableMap<String, Int>>)
++
++    @Nested
++    inner class NestedKotlinTypes {
++        @Test
++        fun nonNullMapValueInList() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<NonNullMapValues>("""{"values":[{"target":null}]}""") }
++            assertEquals(listOf(mapOf("target" to 1)), mapper.readValue<NonNullMapValues>("""{"values":[{"target":1}]}""").values)
++        }
++
++        @Test
++        fun nullableListValueInList() {
++            val value = mapper.readValue<NullableListValues>("""{"values":[[null]]}""")
++            assertEquals(listOf(listOf(null)), value.values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<NullableListValues>("""{"values":[null]}""") }
++        }
++
++        @Test
++        fun nonNullListValueInList() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<NonNullListValues>("""{"values":[[null]]}""") }
++            assertFailsWith<InvalidNullException> { mapper.readValue<NonNullListValues>("""{"values":[null]}""") }
++            assertEquals(listOf(listOf(1)), mapper.readValue<NonNullListValues>("""{"values":[[1]]}""").values)
++        }
++
++        @Test
++        fun nonNullContentOfNullableInnerList() {
++            val nullableInner = mapper.readValue<NullableInnerList>("""{"values":[null]}""")
++            assertEquals(listOf(null), nullableInner.values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<NullableInnerList>("""{"values":[[null]]}""") }
++        }
++
++        @Test
++        fun threeLevels() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<ThreeLevels>("""{"values":[[[null]]]}""") }
++            assertFailsWith<InvalidNullException> { mapper.readValue<ThreeLevels>("""{"values":[[null]]}""") }
++            assertEquals(listOf(listOf(listOf(1))), mapper.readValue<ThreeLevels>("""{"values":[[[1]]]}""").values)
++
++            assertEquals(listOf(listOf(listOf(null))), mapper.readValue<ThreeLevelsNullableLeaf>("""{"values":[[[null]]]}""").values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<ThreeLevelsNullableLeaf>("""{"values":[[null]]}""") }
++        }
++
++        @Test
++        fun mapOfList() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<MapOfList>("""{"values":{"a":[null]}}""") }
++            assertFailsWith<InvalidNullException> { mapper.readValue<MapOfList>("""{"values":{"a":null}}""") }
++            assertEquals(mapOf("a" to listOf(null)), mapper.readValue<MapOfNullableList>("""{"values":{"a":[null]}}""").values)
++        }
++
++        @Test
++        fun mapOfMap() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<MapOfMap>("""{"values":{"a":{"b":null}}}""") }
++            assertEquals(mapOf("a" to mapOf("b" to null)), mapper.readValue<MapOfNullableMap>("""{"values":{"a":{"b":null}}}""").values)
++        }
++
++        @Test
++        fun setOfList() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<SetOfList>("""{"values":[[null]]}""") }
++            assertEquals(setOf(listOf(1)), mapper.readValue<SetOfList>("""{"values":[[1]]}""").values)
++        }
++
++        @Test
++        fun mutableNested() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<MutableNested>("""{"values":[{"a":null}]}""") }
++            assertEquals(listOf(mapOf("a" to 1)), mapper.readValue<MutableNested>("""{"values":[{"a":1}]}""").values)
++        }
++    }
++
++    private data class NestedArrays(val values: Array<Array<Int?>>)
++    private data class NonNullNestedArrays(val values: Array<Array<Int>>)
++    private data class ListOfArray(val values: List<Array<Int>>)
++    private data class ArrayOfList(val values: Array<List<Int>>)
++    private data class ListOfIntArray(val values: List<IntArray>)
++
++    @Nested
++    inner class Arrays {
++        @Test
++        fun nullableElementInNestedArrays() {
++            val value = mapper.readValue<NestedArrays>("""{"values":[[null]]}""")
++            assertEquals(listOf(null), value.values.single().toList())
++        }
++
++        @Test
++        fun nonNullElementInNestedArrays() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<NonNullNestedArrays>("""{"values":[[null]]}""") }
++            assertContentEquals(arrayOf(1), mapper.readValue<NonNullNestedArrays>("""{"values":[[1]]}""").values.single())
++        }
++
++        @Test
++        fun mixedListAndArray() {
++            assertFailsWith<InvalidNullException> { mapper.readValue<ListOfArray>("""{"values":[[null]]}""") }
++            assertFailsWith<InvalidNullException> { mapper.readValue<ArrayOfList>("""{"values":[[null]]}""") }
++            assertEquals(listOf(1), mapper.readValue<ArrayOfList>("""{"values":[[1]]}""").values.single())
++        }
++
++        @Test
++        fun primitiveArrayContentIsNotCovered() {
++            // IntArray has no type argument, so (as for a direct IntArray property) the null is handled by databind.
++            assertFailsWith<MismatchedInputException> { mapper.readValue<ListOfIntArray>("""{"values":[[null]]}""") }
++            val lenient = jsonMapper {
++                addModule(kotlinModule())
++                disable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
++            }
++            assertContentEquals(intArrayOf(0), lenient.readValue<ListOfIntArray>("""{"values":[[null]]}""").values.single())
++        }
++    }
++
++    private data class SameJavaType(
++        val nullable: List<List<String?>>,
++        val nonNull: List<List<String>>,
++    )
++
++    private data class ExplicitSkip(
++        @param:JsonSetter(contentNulls = Nulls.SKIP)
++        val values: List<Map<String, Any>>,
++    )
++
++    private data class ExplicitSkipNullableInner(
++        @param:JsonSetter(contentNulls = Nulls.SKIP)
++        val values: List<Map<String, Any?>>,
++    )
++
++    private data class InProjection(val values: MutableList<in List<Int>>)
++    private data class StarProjection(val values: List<*>)
++    private data class Generic<T>(val values: List<List<T>>)
++
++    @Nested
++    inner class Precedence {
++        @Test
++        fun metadataDoesNotLeakBetweenPropertiesWithTheSameJavaType() {
++            val value = mapper.readValue<SameJavaType>("""{"nullable":[[null]],"nonNull":[["x"]]}""")
++            assertEquals(listOf(listOf(null)), value.nullable)
++
++            val failure = assertFailsWith<InvalidNullException> {
++                mapper.readValue<SameJavaType>("""{"nullable":[[null]],"nonNull":[[null]]}""")
++            }
++            assertEquals("nonNull", failure.propertyName.simpleName)
++        }
++
++        // An explicit @JsonSetter applies to the immediate contents only (as in databind); nested levels follow the Kotlin type.
++        @Test
++        fun explicitContentNullsApplyToImmediateContentsOnly() {
++            val value = mapper.readValue<ExplicitSkip>("""{"values":[null,{"target":"x"}]}""")
++            assertEquals(listOf(mapOf("target" to "x")), value.values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<ExplicitSkip>("""{"values":[null,{"target":null}]}""") }
++
++            val nullableInner = mapper.readValue<ExplicitSkipNullableInner>("""{"values":[null,{"target":null}]}""")
++            assertEquals(listOf(mapOf("target" to null)), nullableInner.values)
++        }
++
++        @Test
++        fun inferredStrictNullChecksTakePrecedenceOverDefaults() {
++            val configuredMapper = jsonMapper {
++                addModule(kotlinModule())
++                changeDefaultNullHandling { it.withContentNulls(Nulls.SKIP) }
++            }
++            assertFailsWith<InvalidNullException> {
++                configuredMapper.readValue<NonNullMapValues>("""{"values":[{"target":null}]}""")
++            }
++            // nullable nested contents follow the configured default
++            val value = configuredMapper.readValue<Response>("""{"unwrapped":[{"target":null}]}""")
++            assertEquals(listOf(emptyMap<String, Any?>()), value.unwrapped)
++        }
++
++        @Test
++        fun configOverrideOfNestedTypeApplies() {
++            val configuredMapper = jsonMapper {
++                addModule(kotlinModule())
++                withConfigOverride(Map::class.java) { it.setNullHandling(JsonSetter.Value.forContentNulls(Nulls.SKIP)) }
++            }
++            val value = configuredMapper.readValue<Response>("""{"unwrapped":[{"target":null}]}""")
++            assertEquals(listOf(emptyMap<String, Any?>()), value.unwrapped)
++            // ... but does not override the Kotlin type
++            assertFailsWith<InvalidNullException> {
++                configuredMapper.readValue<NonNullMapValues>("""{"values":[{"target":null}]}""")
++            }
++        }
++
++        @Test
++        fun disablingStrictNullChecksDisablesNestedInference() {
++            val laxMapper = jsonMapper { addModule(kotlinModule { disable(KotlinFeature.StrictNullChecks) }) }
++            val value = laxMapper.readValue<NonNullMapValues>("""{"values":[{"target":null}]}""")
++            assertEquals(listOf<Map<String, Any?>>(mapOf("target" to null)), value.values)
++            assertEquals<Any?>(listOf(listOf(null)), laxMapper.readValue<NonNullListValues>("""{"values":[[null]]}""").values)
++        }
++
++        @Test
++        fun projectionsAndTypeParametersAreNotChecked() {
++            assertEquals<Any?>(listOf(listOf(null)), mapper.readValue<InProjection>("""{"values":[[null]]}""").values)
++            assertEquals<Any?>(listOf(listOf(null)), mapper.readValue<StarProjection>("""{"values":[[null]]}""").values)
++            assertEquals(listOf(listOf(1)), mapper.readValue<Generic<Int>>("""{"values":[[1]]}""").values)
++        }
++    }
++
++    @JvmInline
++    value class Wrapped(val v: Int)
++
++    private data class NestedValueClass(val values: List<List<Wrapped>>)
++    private data class NestedNullableValueClass(val values: List<List<Wrapped?>>)
++    private data class MapOfValueClassList(val values: Map<String, List<Wrapped>>)
++
++    @JsonTypeInfo(use = JsonTypeInfo.Id.NAME)
++    @JsonSubTypes(JsonSubTypes.Type(Dog::class, name = "dog"))
++    interface Animal
++    data class Dog(val name: String) : Animal
++
++    private data class NestedPolymorphic(val values: List<List<Animal>>)
++    private data class NestedList(val values: List<List<Int>>)
++
++    class MyList<E> : ArrayList<E>()
++
++    private data class InnerSubclass(val values: List<MyList<Int>>)
++    private data class InnerNullableSubclass(val values: List<MyList<Int?>>)
++    private data class InnerSubclassThreeLevels(val values: List<MyList<List<Int>>>)
++    private data class DequeOfList(val values: kotlin.collections.ArrayDeque<List<Int>>)
++
++    data class Node(
++        val name: String,
++        val children: List<List<Node>> = emptyList(),
++        val byKey: Map<String, List<Node?>> = emptyMap(),
++    )
++
++    class CsvToInts : StdConverter<String, List<Int>>() {
++        override fun convert(value: String): List<Int> = value.split(",").map { it.toInt() }
++    }
++
++    private data class Converted(
++        @param:JsonDeserialize(contentConverter = CsvToInts::class)
++        val values: List<List<Int>>,
++    )
++
++    private class AnySetterOfList(@param:JsonAnySetter val extras: Map<String, List<Int>>)
++    private class AnySetterOfNullableList(@param:JsonAnySetter val extras: Map<String, List<Int?>>)
++    private class AnySetterOfNestedList(@param:JsonAnySetter val extras: Map<String, List<List<Int>>>)
++
++    // The property of an any-setter is the one for each value of the Map: its contents are those of the values.
++    @Nested
++    inner class AnySetter {
++        @Test
++        fun contentsOfValues() {
++            assertEquals(mapOf("a" to listOf(1)), mapper.readValue<AnySetterOfList>("""{"a":[1]}""").extras)
++            assertFailsWith<InvalidNullException> { mapper.readValue<AnySetterOfList>("""{"a":[null]}""") }
++            assertEquals(mapOf("a" to listOf(null)), mapper.readValue<AnySetterOfNullableList>("""{"a":[null]}""").extras)
++        }
++
++        @Test
++        fun nestedContentsOfValues() {
++            assertEquals(mapOf("a" to listOf(listOf(1))), mapper.readValue<AnySetterOfNestedList>("""{"a":[[1]]}""").extras)
++            assertFailsWith<InvalidNullException> { mapper.readValue<AnySetterOfNestedList>("""{"a":[null]}""") }
++            assertFailsWith<InvalidNullException> { mapper.readValue<AnySetterOfNestedList>("""{"a":[[null]]}""") }
++        }
++    }
++
++    @Nested
++    inner class OtherContents {
++        @Test
++        fun subclassAsInnerContainer() {
++            assertEquals<Any?>(listOf(listOf(1)), mapper.readValue<InnerSubclass>("""{"values":[[1]]}""").values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<InnerSubclass>("""{"values":[[null]]}""") }
++            assertEquals<Any?>(listOf(listOf(null)), mapper.readValue<InnerNullableSubclass>("""{"values":[[null]]}""").values)
++            // Nothing is assigned to the contents of a container that is not handled by databind itself,
++            // so what is inside the subclass is left to databind.
++            assertEquals<Any?>(listOf(listOf(listOf(1))), mapper.readValue<InnerSubclassThreeLevels>("""{"values":[[[1]]]}""").values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<InnerSubclassThreeLevels>("""{"values":[[null]]}""") }
++        }
++
++        @Test
++        fun kotlinArrayDeque() {
++            assertEquals<Any?>(listOf(listOf(1)), mapper.readValue<DequeOfList>("""{"values":[[1]]}""").values.toList())
++            assertFailsWith<InvalidNullException> { mapper.readValue<DequeOfList>("""{"values":[[null]]}""") }
++        }
++
++        @Test
++        fun recursiveType() {
++            val value = mapper.readValue<Node>(
++                """{"name":"a","children":[[{"name":"b","children":[[{"name":"c"}]]}]],"byKey":{"k":[{"name":"d"},null]}}"""
++            )
++            assertEquals("c", value.children[0][0].children[0][0].name)
++            assertEquals(listOf("d", null), value.byKey.getValue("k").map { it?.name })
++
++            assertFailsWith<InvalidNullException> { mapper.readValue<Node>("""{"name":"a","children":[[null]]}""") }
++            assertFailsWith<InvalidNullException> {
++                mapper.readValue<Node>("""{"name":"a","children":[[{"name":"b","children":[[null]]}]]}""")
++            }
++            assertFailsWith<InvalidNullException> { mapper.readValue<Node>("""{"name":"a","byKey":{"k":null}}""") }
++        }
++
++        @Test
++        fun contentConverter() {
++            // The stand-in becomes the delegate of the converter, for the input type of the converter.
++            assertEquals(listOf(listOf(1, 2), listOf(3)), mapper.readValue<Converted>("""{"values":["1,2","3"]}""").values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<Converted>("""{"values":["1,2",null]}""") }
++        }
++
++        @Test
++        fun firstUseFromManyThreads() {
++            repeat(20) {
++                val fresh = jsonMapper { addModule(kotlinModule()) }
++                val failures = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
++                val start = java.util.concurrent.CountDownLatch(1)
++                val threads = (1..8).map { i ->
++                    Thread {
++                        start.await()
++                        try {
++                            if (i % 2 == 0) {
++                                assertEquals(listOf(listOf(listOf(1))), fresh.readValue<ThreeLevels>("""{"values":[[[1]]]}""").values)
++                                assertFailsWith<InvalidNullException> { fresh.readValue<ThreeLevels>("""{"values":[[[null]]]}""") }
++                            } else {
++                                assertEquals(listOf(listOf(null)), fresh.readValue<NullableListValues>("""{"values":[[null]]}""").values)
++                                assertFailsWith<InvalidNullException> { fresh.readValue<SameJavaType>("""{"nullable":[[null]],"nonNull":[[null]]}""") }
++                            }
++                        } catch (e: Throwable) {
++                            failures.add(e)
++                        }
++                    }.apply { start() }
++                }
++                start.countDown()
++                threads.forEach { it.join() }
++                assertEquals(emptyList<Throwable>(), failures.toList())
++            }
++        }
++
++        @Test
++        fun valueClassContents() {
++            assertEquals(listOf(listOf(Wrapped(1))), mapper.readValue<NestedValueClass>("""{"values":[[1]]}""").values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<NestedValueClass>("""{"values":[[null]]}""") }
++            assertEquals(listOf(listOf(null)), mapper.readValue<NestedNullableValueClass>("""{"values":[[null]]}""").values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<MapOfValueClassList>("""{"values":{"a":[null]}}""") }
++            assertEquals(mapOf("a" to listOf(Wrapped(1))), mapper.readValue<MapOfValueClassList>("""{"values":{"a":[1]}}""").values)
++        }
++
++        @Test
++        fun polymorphicContents() {
++            val value = mapper.readValue<NestedPolymorphic>("""{"values":[[{"@type":"dog","name":"rex"}]]}""")
++            assertEquals(listOf(listOf(Dog("rex"))), value.values)
++            assertFailsWith<InvalidNullException> { mapper.readValue<NestedPolymorphic>("""{"values":[[null]]}""") }
++        }
++
++        @Test
++        fun defaultTyping() {
++            val typed = jsonMapper {
++                addModule(kotlinModule())
++                activateDefaultTyping(
++                    BasicPolymorphicTypeValidator.builder().allowIfBaseType(Any::class.java).build(),
++                    DefaultTyping.NON_FINAL,
++                )
++            }
++            val src = typed.writeValueAsString(NestedList(listOf(listOf(1, 2))))
++            assertEquals(NestedList(listOf(listOf(1, 2))), typed.readValue<NestedList>(src))
++            val withNull = typed.writeValueAsString(NestedList(listOf(listOf(1, 2)))).replace("2]", "null]")
++            assertFailsWith<InvalidNullException> { typed.readValue<NestedList>(withNull) }
++        }
++    }
++}

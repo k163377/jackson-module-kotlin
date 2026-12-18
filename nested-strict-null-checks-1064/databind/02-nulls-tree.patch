@@ -1,0 +1,1410 @@
+diff --git a/src/main/java/tools/jackson/databind/AnnotationIntrospector.java b/src/main/java/tools/jackson/databind/AnnotationIntrospector.java
+index 0f65044a5..610497a89 100644
+--- a/src/main/java/tools/jackson/databind/AnnotationIntrospector.java
++++ b/src/main/java/tools/jackson/databind/AnnotationIntrospector.java
+@@ -1319,6 +1319,28 @@ public abstract class AnnotationIntrospector
+         return JsonSetter.Value.empty();
+     }
+ 
++    /**
++     * Method for finding handling of incoming {@code null}s for the value assigned
++     * using given accessor and, recursively, for contents of that value: unlike with
++     * {@link #findSetterInfo}, handling may be specified for any level of
++     * nested structured types (like {@code List<Map<String, List<String>>>}).
++     *<p>
++     * Returned tree needs to match structure of the type of value to assign:
++     * for setter methods that is the type of the (last) parameter, not the return type.
++     *<p>
++     * For value itself and for its immediate content, settings found using
++     * {@link #findSetterInfo} have precedence over the returned tree. At every level
++     * tree has precedence over Config Overrides and global defaults; levels for which
++     * tree specifies nothing are handled as if there was no tree.
++     *
++     * @return Handling to use, if specified; {@code null} if not
++     *
++     * @since 3.4
++     */
++    public NullsTree findNullsTree(MapperConfig<?> config, Annotated a) {
++        return null;
++    }
++
+     /**
+      * Method for finding merge settings for property, if any.
+      */
+diff --git a/src/main/java/tools/jackson/databind/PropertyMetadata.java b/src/main/java/tools/jackson/databind/PropertyMetadata.java
+index 1d13bcdac..c8b9750ac 100644
+--- a/src/main/java/tools/jackson/databind/PropertyMetadata.java
++++ b/src/main/java/tools/jackson/databind/PropertyMetadata.java
+@@ -5,6 +5,7 @@ import java.io.Serial;
+ import com.fasterxml.jackson.annotation.Nulls;
+ 
+ import tools.jackson.databind.introspect.AnnotatedMember;
++import tools.jackson.databind.introspect.NullsTree;
+ 
+ /**
+  * Simple container class used for storing "additional" metadata about
+@@ -108,6 +109,14 @@ public class PropertyMetadata
+      */
+     protected Nulls _valueNulls, _contentNulls;
+ 
++    /**
++     * Handling of incoming `null`s for nested levels of structured value,
++     * if specified: see {@link #getNullsTree()}.
++     *
++     * @since 3.4
++     */
++    protected final NullsTree _nullsTree;
++
+     /*
+     /**********************************************************
+     /* Construction, configuration
+@@ -119,6 +128,16 @@ public class PropertyMetadata
+      */
+     protected PropertyMetadata(Boolean req, String desc, Integer index, String def,
+             MergeInfo mergeInfo, Nulls valueNulls, Nulls contentNulls)
++    {
++        this(req, desc, index, def, mergeInfo, valueNulls, contentNulls, null);
++    }
++
++    /**
++     * @since 3.4
++     */
++    protected PropertyMetadata(Boolean req, String desc, Integer index, String def,
++            MergeInfo mergeInfo, Nulls valueNulls, Nulls contentNulls,
++            NullsTree nullsTree)
+     {
+         _required = req;
+         _description = desc;
+@@ -127,6 +146,7 @@ public class PropertyMetadata
+         _mergeInfo = mergeInfo;
+         _valueNulls = valueNulls;
+         _contentNulls = contentNulls;
++        _nullsTree = nullsTree;
+     }
+ 
+     public static PropertyMetadata construct(Boolean req, String desc, Integer index,
+@@ -150,7 +170,8 @@ public class PropertyMetadata
+     {
+         if ((_description == null) && (_index == null) && (_defaultValue == null)
+                 && (_mergeInfo == null)
+-                && (_valueNulls == null) && (_contentNulls == null)) {
++                && (_valueNulls == null) && (_contentNulls == null)
++                && (_nullsTree == null)) {
+             if (_required == null) {
+                 return STD_REQUIRED_OR_OPTIONAL;
+             }
+@@ -161,18 +182,29 @@ public class PropertyMetadata
+ 
+     public PropertyMetadata withDescription(String desc) {
+         return new PropertyMetadata(_required, desc, _index, _defaultValue,
+-                _mergeInfo, _valueNulls, _contentNulls);
++                _mergeInfo, _valueNulls, _contentNulls, _nullsTree);
+     }
+ 
+     public PropertyMetadata withMergeInfo(MergeInfo mergeInfo) {
+         return new PropertyMetadata(_required, _description, _index, _defaultValue,
+-                mergeInfo, _valueNulls, _contentNulls);
++                mergeInfo, _valueNulls, _contentNulls, _nullsTree);
+     }
+ 
+     public PropertyMetadata withNulls(Nulls valueNulls,
+             Nulls contentNulls) {
+         return new PropertyMetadata(_required, _description, _index, _defaultValue,
+-                _mergeInfo, valueNulls, contentNulls);
++                _mergeInfo, valueNulls, contentNulls, _nullsTree);
++    }
++
++    /**
++     * @since 3.4
++     */
++    public PropertyMetadata withNullsTree(NullsTree nullsTree) {
++        if (nullsTree == _nullsTree) {
++            return this;
++        }
++        return new PropertyMetadata(_required, _description, _index, _defaultValue,
++                _mergeInfo, _valueNulls, _contentNulls, nullsTree);
+     }
+ 
+     public PropertyMetadata withDefaultValue(String def) {
+@@ -185,12 +217,12 @@ public class PropertyMetadata
+             return this;
+         }
+         return new PropertyMetadata(_required, _description, _index, def,
+-                _mergeInfo, _valueNulls, _contentNulls);
++                _mergeInfo, _valueNulls, _contentNulls, _nullsTree);
+     }
+ 
+     public PropertyMetadata withIndex(Integer index) {
+         return new PropertyMetadata(_required, _description, index, _defaultValue,
+-                _mergeInfo, _valueNulls, _contentNulls);
++                _mergeInfo, _valueNulls, _contentNulls, _nullsTree);
+     }
+ 
+     public PropertyMetadata withRequired(Boolean b) {
+@@ -202,7 +234,7 @@ public class PropertyMetadata
+             return this;
+         }
+         return new PropertyMetadata(b, _description, _index, _defaultValue,
+-                _mergeInfo, _valueNulls, _contentNulls);
++                _mergeInfo, _valueNulls, _contentNulls, _nullsTree);
+     }
+ 
+     /*
+@@ -254,4 +286,22 @@ public class PropertyMetadata
+      * @since 2.9
+      */
+     public Nulls getContentNulls() { return _contentNulls; }
++
++    /**
++     * Accessor for handling of incoming `null`s for nested levels of structured
++     * value, if specified (see {@link AnnotationIntrospector#findNullsTree}):
++     * returned node is for the value itself (looking through reference types),
++     * its children are for contents of the value.
++     *<p>
++     * Handling for the value itself has already been resolved into
++     * {@link #getValueNulls()}. For content of the value, what tree specifies
++     * has precedence over {@link #getContentNulls()} (which is resolved
++     * without the tree: if property has explicit setting, tree specifies nothing
++     * for content).
++     *
++     * @return Tree for the value, if specified; {@code null} if not
++     *
++     * @since 3.4
++     */
++    public NullsTree getNullsTree() { return _nullsTree; }
+ }
+diff --git a/src/main/java/tools/jackson/databind/deser/BasicDeserializerFactory.java b/src/main/java/tools/jackson/databind/deser/BasicDeserializerFactory.java
+index cefcfc04f..d6fbec170 100644
+--- a/src/main/java/tools/jackson/databind/deser/BasicDeserializerFactory.java
++++ b/src/main/java/tools/jackson/databind/deser/BasicDeserializerFactory.java
+@@ -622,10 +622,22 @@ public abstract class BasicDeserializerFactory
+     final PropertyMetadata _getSetterInfo(MapperConfig<?> config,
+             BeanProperty prop, PropertyMetadata metadata)
+     {
++        return _getSetterInfo(config, prop, metadata, false);
++    }
++
++    /**
++     * @param forContentOfMember Whether property is for content of the value of
++     *    its member (as is the case for "any setter" of {@code Map} type),
++     *    and not for the value itself
++     */
++    final PropertyMetadata _getSetterInfo(MapperConfig<?> config,
++            BeanProperty prop, PropertyMetadata metadata, boolean forContentOfMember)
++    {
+ 
+         boolean needMerge = true;
+         Nulls valueNulls = null;
+         Nulls contentNulls = null;
++        NullsTree nullsTree = null;
+ 
+         // NOTE: compared to `POJOPropertyBuilder`, synthetic properties only
+         // have the primary member, not other accessors, so code bit simpler
+@@ -639,6 +651,21 @@ public abstract class BasicDeserializerFactory
+                 valueNulls = propSetterInfo.nonDefaultValueNulls();
+                 contentNulls = propSetterInfo.nonDefaultContentNulls();
+             }
++            // If not, handling for type structure of the property?
++            nullsTree = config.getAnnotationIntrospector().findNullsTree(config, prim);
++            if ((nullsTree != null) && forContentOfMember) {
++                nullsTree = nullsTree.getContent();
++            }
++            if (nullsTree != null) {
++                if (valueNulls == null) {
++                    valueNulls = nullsTree.getNulls();
++                }
++                nullsTree = nullsTree.skipReferences(prop.getType());
++                // explicit "content nulls" of the property has precedence over tree
++                if ((contentNulls != null) && (nullsTree != null)) {
++                    nullsTree = nullsTree.withoutContentNulls();
++                }
++            }
+             // If not, config override?
+             // 25-Oct-2016, tatu: Either this, or type of accessor...
+             if (needMerge || (valueNulls == null) || (contentNulls == null)) {
+@@ -666,6 +693,9 @@ public abstract class BasicDeserializerFactory
+         if ((valueNulls != null) || (contentNulls != null)) {
+             metadata = metadata.withNulls(valueNulls, contentNulls);
+         }
++        if ((nullsTree != null) && !nullsTree.isEmpty()) {
++            metadata = metadata.withNullsTree(nullsTree);
++        }
+         return metadata;
+     }
+ 
+diff --git a/src/main/java/tools/jackson/databind/deser/BeanDeserializerFactory.java b/src/main/java/tools/jackson/databind/deser/BeanDeserializerFactory.java
+index 33ea65cc5..e4c96be76 100644
+--- a/src/main/java/tools/jackson/databind/deser/BeanDeserializerFactory.java
++++ b/src/main/java/tools/jackson/databind/deser/BeanDeserializerFactory.java
+@@ -934,7 +934,7 @@ ClassUtil.name(name), ((AnnotatedParameter) m).getIndex());
+             valueType = am.getParameterType(1);
+             // Need to resolve for possible generic types (like Maps, Collections)
+             valueType = resolveMemberAndTypeAnnotations(ctxt, mutator, valueType);
+-            prop = _constructAnySetterProperty(ctxt, mutator, valueType);
++            prop = _constructAnySetterProperty(ctxt, mutator, valueType, false);
+ 
+         } else if (isField) {
+             AnnotatedField af = (AnnotatedField) mutator;
+@@ -945,13 +945,13 @@ ClassUtil.name(name), ((AnnotatedParameter) m).getIndex());
+                 fieldType = resolveMemberAndTypeAnnotations(ctxt, mutator, fieldType);
+                 keyType = fieldType.getKeyType();
+                 valueType = fieldType.getContentType();
+-                prop = _constructAnySetterProperty(ctxt, mutator, valueType);
++                prop = _constructAnySetterProperty(ctxt, mutator, valueType, true);
+             } else if (fieldType.hasRawClass(JsonNode.class)
+                     || fieldType.hasRawClass(ObjectNode.class)) {
+                 fieldType = resolveMemberAndTypeAnnotations(ctxt, mutator, fieldType);
+                 // Deserialize is individual values of ObjectNode, not full ObjectNode, so:
+                 valueType = ctxt.constructType(JsonNode.class);
+-                prop = _constructAnySetterProperty(ctxt, mutator, valueType);
++                prop = _constructAnySetterProperty(ctxt, mutator, valueType, false);
+ 
+                 // Unlike with more complicated types, here we do not allow any annotation
+                 // overrides etc but instead short-cut handling:
+@@ -972,12 +972,12 @@ ClassUtil.name(name), ((AnnotatedParameter) m).getIndex());
+                 paramType = resolveMemberAndTypeAnnotations(ctxt, mutator, paramType);
+                 keyType = paramType.getKeyType();
+                 valueType = paramType.getContentType();
+-                prop = _constructAnySetterProperty(ctxt, mutator, valueType);
++                prop = _constructAnySetterProperty(ctxt, mutator, valueType, true);
+             } else if (paramType.hasRawClass(JsonNode.class) || paramType.hasRawClass(ObjectNode.class)) {
+                 paramType = resolveMemberAndTypeAnnotations(ctxt, mutator, paramType);
+                 // Deserialize is individual values of ObjectNode, not full ObjectNode, so:
+                 valueType = ctxt.constructType(JsonNode.class);
+-                prop = _constructAnySetterProperty(ctxt, mutator, valueType);
++                prop = _constructAnySetterProperty(ctxt, mutator, valueType, false);
+ 
+                 // Unlike with more complicated types, here we do not allow any annotation
+                 // overrides etc but instead short-cut handling:
+@@ -1031,13 +1031,19 @@ ClassUtil.name(name), ((AnnotatedParameter) m).getIndex());
+                 prop, mutator, valueType, keyDeser, deser, typeDeser);
+     }
+ 
++    /**
++     * @param forContentOfMutator Whether property type is the content type of
++     *    the value of mutator ({@code Map} valued field, parameter), instead of
++     *    being the type of the value itself
++     */
+     private BeanProperty.Std _constructAnySetterProperty(DeserializationContext ctxt,
+-            AnnotatedMember mutator, JavaType propType)
++            AnnotatedMember mutator, JavaType propType, boolean forContentOfMutator)
+     {
+         PropertyName name = PropertyName.construct(mutator.getName());
+         BeanProperty.Std prop = new BeanProperty.Std(name, propType, null, mutator,
+                 PropertyMetadata.STD_OPTIONAL);
+-        PropertyMetadata metadata = _getSetterInfo(ctxt.getConfig(), prop, prop.getMetadata());
++        PropertyMetadata metadata = _getSetterInfo(ctxt.getConfig(), prop, prop.getMetadata(),
++                forContentOfMutator);
+         if (metadata != prop.getMetadata()) {
+             prop = new BeanProperty.Std(name, propType, null, mutator, metadata);
+         }
+diff --git a/src/main/java/tools/jackson/databind/deser/bean/BeanDeserializerBase.java b/src/main/java/tools/jackson/databind/deser/bean/BeanDeserializerBase.java
+index 57aad0bef..9a8e91097 100644
+--- a/src/main/java/tools/jackson/databind/deser/bean/BeanDeserializerBase.java
++++ b/src/main/java/tools/jackson/databind/deser/bean/BeanDeserializerBase.java
+@@ -818,6 +818,18 @@ public abstract class BeanDeserializerBase
+             valueNulls = propSetterInfo.nonDefaultValueNulls();
+             contentNulls = propSetterInfo.nonDefaultContentNulls();
+         }
++        // If not, handling for type structure of the property?
++        NullsTree nullsTree = ctxt.getAnnotationIntrospector().findNullsTree(config, accessor);
++        if (nullsTree != null) {
++            if (valueNulls == null) {
++                valueNulls = nullsTree.getNulls();
++            }
++            nullsTree = nullsTree.skipReferences(type);
++            // explicit "content nulls" of the property has precedence over tree
++            if ((contentNulls != null) && (nullsTree != null)) {
++                nullsTree = nullsTree.withoutContentNulls();
++            }
++        }
+         // If not, config override?
+         if (needMerge || (valueNulls == null) || (contentNulls == null)) {
+             ConfigOverride co = config.getConfigOverride(type.getRawClass());
+@@ -843,6 +855,9 @@ public abstract class BeanDeserializerBase
+         if ((valueNulls != null) || (contentNulls != null)) {
+             metadata = metadata.withNulls(valueNulls, contentNulls);
+         }
++        if ((nullsTree != null) && !nullsTree.isEmpty()) {
++            metadata = metadata.withNullsTree(nullsTree);
++        }
+         return metadata;
+     }
+ 
+diff --git a/src/main/java/tools/jackson/databind/deser/jdk/MapEntryDeserializer.java b/src/main/java/tools/jackson/databind/deser/jdk/MapEntryDeserializer.java
+index 73af289c5..2219843fe 100644
+--- a/src/main/java/tools/jackson/databind/deser/jdk/MapEntryDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/jdk/MapEntryDeserializer.java
+@@ -536,7 +536,7 @@ public class MapEntryDeserializer
+             kd = findConvertingContentDeserializer(ctxt, property, kd);
+             JavaType keyType = _valueType.containedTypeOrUnknown(0);
+             // [databind#6499]: content nulls of property do not apply to key (or its content)
+-            final BeanProperty keyProp = _contentProperty(ctxt, property, keyType);
++            final BeanProperty keyProp = _keyProperty(ctxt, property, keyType);
+             if (kd == null) {
+                 kd = ctxt.findContextualValueDeserializer(keyType, keyProp);
+             } else { // if directly assigned, probably not yet contextual, so:
+diff --git a/src/main/java/tools/jackson/databind/deser/std/StdConvertingDeserializer.java b/src/main/java/tools/jackson/databind/deser/std/StdConvertingDeserializer.java
+index 556dbdc6d..b2a7f2470 100644
+--- a/src/main/java/tools/jackson/databind/deser/std/StdConvertingDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/std/StdConvertingDeserializer.java
+@@ -127,6 +127,9 @@ public class StdConvertingDeserializer<T>
+     @Override
+     public ValueDeserializer<?> createContextual(DeserializationContext ctxt, BeanProperty property)
+     {
++        // Nulls tree of the property (if any) matches structure of the type of property,
++        // that is, output of the converter: must not apply it to input
++        property = _withoutNullsTree(property);
+         // First: if already got deserializer to delegate to, contextualize it:
+         if (_delegateDeserializer != null) {
+             ValueDeserializer<?> deser = ctxt.handleSecondaryContextualization(_delegateDeserializer,
+diff --git a/src/main/java/tools/jackson/databind/deser/std/StdDeserializer.java b/src/main/java/tools/jackson/databind/deser/std/StdDeserializer.java
+index ac76c56b2..b6cb069e0 100644
+--- a/src/main/java/tools/jackson/databind/deser/std/StdDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/std/StdDeserializer.java
+@@ -24,6 +24,7 @@ import tools.jackson.databind.deser.impl.NullsConstantProvider;
+ import tools.jackson.databind.deser.impl.NullsFailProvider;
+ import tools.jackson.databind.introspect.AnnotatedClass;
+ import tools.jackson.databind.introspect.AnnotatedMember;
++import tools.jackson.databind.introspect.NullsTree;
+ import tools.jackson.databind.jsontype.TypeDeserializer;
+ import tools.jackson.databind.type.LogicalType;
+ import tools.jackson.databind.util.AccessPattern;
+@@ -2170,7 +2171,17 @@ inputDesc, _coercedTypeDesc(targetType));
+     protected Nulls findContentNullStyle(DeserializationContext ctxt, BeanProperty prop)
+     {
+         if (prop != null) {
+-            return prop.getMetadata().getContentNulls();
++            final PropertyMetadata md = prop.getMetadata();
++            // "Nulls tree" of the property, if any, has precedence over Config Overrides
++            // and global default (explicit setting of property was removed from tree)
++            final NullsTree tree = md.getNullsTree();
++            if (tree != null) {
++                Nulls nulls = tree.findContentNulls();
++                if (nulls != null) {
++                    return nulls;
++                }
++            }
++            return md.getContentNulls();
+         }
+         // 24-Aug-2021, tatu: As per [databind#3227] root values also need
+         //     to be checked for content nulls
+@@ -2183,8 +2194,10 @@ inputDesc, _coercedTypeDesc(targetType));
+      * to pass when contextualizing content (element, value) deserializer:
+      * needed since "content nulls" setting of the property only applies to
+      * immediate content of the property value, and must not be visible to
+-     * nested containers. Nested levels instead use Config Override
+-     * of the nested type (if any), then global default.
++     * nested containers. Nested levels instead use what "nulls tree" of
++     * the property (see {@link PropertyMetadata#getNullsTree()}) specifies for
++     * the level (if anything), then Config Override of the nested type (if any),
++     * then global default.
+      *<p>
+      * If content is itself a container, returned property also reports
+      * {@code contentType} as its type, so that nested container sees
+@@ -2196,13 +2209,43 @@ inputDesc, _coercedTypeDesc(targetType));
+      */
+     protected BeanProperty _contentProperty(DeserializationContext ctxt,
+             BeanProperty prop, JavaType contentType)
++    {
++        return _nestedProperty(ctxt, prop, contentType, false);
++    }
++
++    /**
++     * Method similar to {@link #_contentProperty} but for types that have
++     * structured keys (like {@code Map.Entry}): returns the property
++     * to pass when contextualizing key deserializer.
++     *
++     * @since 3.4
++     */
++    protected BeanProperty _keyProperty(DeserializationContext ctxt,
++            BeanProperty prop, JavaType keyType)
++    {
++        return _nestedProperty(ctxt, prop, keyType, true);
++    }
++
++    private BeanProperty _nestedProperty(DeserializationContext ctxt,
++            BeanProperty prop, JavaType nestedType, boolean forKey)
+     {
+         if (prop == null) {
+             return null;
+         }
++        final PropertyMetadata md = prop.getMetadata();
+         final DeserializationConfig config = ctxt.getConfig();
++        // "Nulls tree" of the property, if any: nested level gets matching sub-tree
++        final NullsTree tree = md.getNullsTree();
++        NullsTree nestedTree = null;
++        if (tree != null) {
++            nestedTree = forKey ? tree.getKey() : tree.getContent();
++            if (nestedTree != null) {
++                nestedTree = nestedTree.skipReferences(nestedType);
++            }
++        }
++        // "Content nulls" for nested level: Config Override of nested type, global default
+         Nulls nulls = null;
+-        JsonSetter.Value nullHandling = config.getConfigOverride(contentType.getRawClass())
++        JsonSetter.Value nullHandling = config.getConfigOverride(nestedType.getRawClass())
+                 .getNullHandling();
+         if (nullHandling != null) {
+             nulls = nullHandling.nonDefaultContentNulls();
+@@ -2210,15 +2253,33 @@ inputDesc, _coercedTypeDesc(targetType));
+         if (nulls == null) {
+             nulls = config.getDefaultNullHandling().nonDefaultContentNulls();
+         }
+-        final PropertyMetadata md = prop.getMetadata();
+-        final boolean container = contentType.isContainerType();
+-        if ((nulls == md.getContentNulls()) && !container) {
++        final boolean container = nestedType.isContainerType();
++        if ((nulls == md.getContentNulls()) && (nestedTree == tree) && !container) {
+             return prop;
+         }
+         // Type only changes for nested containers: what other content gets to see
+         // must not depend on null handling settings
+-        return new ContentProperty(prop, container ? contentType : prop.getType(),
+-                md.withNulls(md.getValueNulls(), nulls));
++        return new ContentProperty(prop, container ? nestedType : prop.getType(),
++                md.withNulls(md.getValueNulls(), nulls).withNullsTree(nestedTree));
++    }
++
++    /**
++     * Helper method for getting property to pass when contextualizing a deserializer
++     * for a type other than what given property (and its "nulls tree", if any) is for,
++     * such as input type of a converter.
++     *
++     * @since 3.4
++     */
++    protected BeanProperty _withoutNullsTree(BeanProperty prop)
++    {
++        if (prop == null) {
++            return null;
++        }
++        final PropertyMetadata md = prop.getMetadata();
++        if (md.getNullsTree() == null) {
++            return prop;
++        }
++        return new ContentProperty(prop, prop.getType(), md.withNullsTree(null));
+     }
+ 
+     /**
+diff --git a/src/main/java/tools/jackson/databind/introspect/AnnotationIntrospectorPair.java b/src/main/java/tools/jackson/databind/introspect/AnnotationIntrospectorPair.java
+index 482be2a3d..35b083668 100644
+--- a/src/main/java/tools/jackson/databind/introspect/AnnotationIntrospectorPair.java
++++ b/src/main/java/tools/jackson/databind/introspect/AnnotationIntrospectorPair.java
+@@ -715,6 +715,12 @@ public class AnnotationIntrospectorPair
+             ? v1 : v2.withOverrides(v1);
+     }
+ 
++    @Override
++    public NullsTree findNullsTree(MapperConfig<?> config, Annotated a) {
++        return NullsTree.merge(_secondary.findNullsTree(config, a),
++                _primary.findNullsTree(config, a));
++    }
++
+     @Override
+     public Boolean findMergeInfo(MapperConfig<?> config, Annotated a) {
+         Boolean b = _primary.findMergeInfo(config, a);
+diff --git a/src/main/java/tools/jackson/databind/introspect/NullsTree.java b/src/main/java/tools/jackson/databind/introspect/NullsTree.java
+new file mode 100644
+index 000000000..eafc974a9
+--- /dev/null
++++ b/src/main/java/tools/jackson/databind/introspect/NullsTree.java
+@@ -0,0 +1,239 @@
++package tools.jackson.databind.introspect;
++
++import java.io.Serial;
++import java.util.Objects;
++
++import com.fasterxml.jackson.annotation.Nulls;
++
++import tools.jackson.databind.JavaType;
++
++/**
++ * Value class that specifies handling of incoming {@code null}s for a value and,
++ * recursively, for its contents. Structure matches that of the type of the value:
++ * {@link #getContent()} is for what {@link JavaType#getContentType()} is the type of
++ * (array and {@code Collection} elements, {@code Map} values, referenced values),
++ * {@link #getKey()} for what {@link JavaType#getKeyType()} is the type of.
++ * Unlike {@link com.fasterxml.jackson.annotation.JsonSetter.Value}, which only covers
++ * value itself and its immediate content, this allows specifying handling for
++ * any level of nested structured types.
++ *<p>
++ * At every level handling may be left unspecified ({@code null}), in which case
++ * handling is determined same way as if no tree was specified
++ * (Config Overrides, global default).
++ *<p>
++ * Instances are immutable and may be shared.
++ *
++ * @see tools.jackson.databind.AnnotationIntrospector#findNullsTree
++ *
++ * @since 3.4
++ */
++public final class NullsTree
++    implements java.io.Serializable
++{
++    @Serial
++    private static final long serialVersionUID = 1L;
++
++    private final static NullsTree EMPTY = new NullsTree(null, null, null);
++
++    private final Nulls _nulls;
++
++    private final NullsTree _content;
++
++    private final NullsTree _key;
++
++    private NullsTree(Nulls nulls, NullsTree content, NullsTree key) {
++        _nulls = nulls;
++        _content = content;
++        _key = key;
++    }
++
++    /*
++    /**********************************************************************
++    /* Factory methods
++    /**********************************************************************
++     */
++
++    /**
++     * @return Instance that specifies nothing, for value or for its contents
++     */
++    public static NullsTree empty() {
++        return EMPTY;
++    }
++
++    /**
++     * @param nulls Handling of {@code null} for the value itself; {@code null}
++     *   (or {@link Nulls#DEFAULT}) if not specified
++     * @param content Handling for content of the value, if any; {@code null} if not specified
++     * @param key Handling for key of the value, if any; {@code null} if not specified
++     */
++    public static NullsTree construct(Nulls nulls, NullsTree content, NullsTree key)
++    {
++        if (nulls == Nulls.DEFAULT) {
++            nulls = null;
++        }
++        if ((content != null) && content.isEmpty()) {
++            content = null;
++        }
++        if ((key != null) && key.isEmpty()) {
++            key = null;
++        }
++        if ((nulls == null) && (content == null) && (key == null)) {
++            return EMPTY;
++        }
++        return new NullsTree(nulls, content, key);
++    }
++
++    /**
++     * Factory method for combining two instances so that anything {@code overrides}
++     * specifies is used, at each level; and {@code base} is used for the rest.
++     *
++     * @return Combination of the two; {@code null} if both are {@code null}
++     */
++    public static NullsTree merge(NullsTree base, NullsTree overrides)
++    {
++        if ((base == null) || base.isEmpty()) {
++            return overrides;
++        }
++        if ((overrides == null) || overrides.isEmpty() || (overrides == base)) {
++            return base;
++        }
++        return construct((overrides._nulls != null) ? overrides._nulls : base._nulls,
++                merge(base._content, overrides._content),
++                merge(base._key, overrides._key));
++    }
++
++    @Serial
++    protected Object readResolve() {
++        return isEmpty() ? EMPTY : this;
++    }
++
++    /*
++    /**********************************************************************
++    /* Mutant factories
++    /**********************************************************************
++     */
++
++    public NullsTree withNulls(Nulls nulls) {
++        return construct(nulls, _content, _key);
++    }
++
++    public NullsTree withContent(NullsTree content) {
++        return construct(_nulls, content, _key);
++    }
++
++    public NullsTree withKey(NullsTree key) {
++        return construct(_nulls, _content, key);
++    }
++
++    /**
++     * @return Instance that does not specify handling of {@code null} for content
++     *   of the value, but is otherwise same as this instance
++     */
++    public NullsTree withoutContentNulls() {
++        if ((_content == null) || (_content._nulls == null)) {
++            return this;
++        }
++        return construct(_nulls, _content.withNulls(null), _key);
++    }
++
++    /**
++     * @return Combination in which anything {@code overrides} specifies is used,
++     *   at each level, and this instance is used for the rest
++     */
++    public NullsTree withOverrides(NullsTree overrides) {
++        return merge(this, overrides);
++    }
++
++    /*
++    /**********************************************************************
++    /* Accessors
++    /**********************************************************************
++     */
++
++    /**
++     * @return Handling of {@code null} for the value itself; {@code null}
++     *   if not specified (never {@link Nulls#DEFAULT})
++     */
++    public Nulls getNulls() {
++        return _nulls;
++    }
++
++    /**
++     * @return Handling for content of the value (array and {@code Collection} elements,
++     *   {@code Map} values, referenced values); {@code null} if nothing specified
++     */
++    public NullsTree getContent() {
++        return _content;
++    }
++
++    /**
++     * @return Handling for key of the value; {@code null} if nothing specified
++     */
++    public NullsTree getKey() {
++        return _key;
++    }
++
++    /**
++     * Convenience accessor for handling of {@code null} for content of the value.
++     *
++     * @return Handling of {@code null} content; {@code null} if not specified
++     */
++    public Nulls findContentNulls() {
++        return (_content == null) ? null : _content._nulls;
++    }
++
++    public boolean isEmpty() {
++        return (_nulls == null) && (_content == null) && (_key == null);
++    }
++
++    /**
++     * Helper method for finding the node that applies to the first non-reference
++     * type, when this instance is for value of given type: reference types (like
++     * {@code Optional}) do not handle {@code null}s of what they refer to themselves
++     * but leave that to deserializer of the referenced type.
++     *
++     * @return Node for the first non-reference type; {@code null} if nothing
++     *   specified for it
++     */
++    public NullsTree skipReferences(JavaType type)
++    {
++        NullsTree node = this;
++        while ((node != null) && (type != null) && type.isReferenceType()) {
++            node = node._content;
++            type = type.getReferencedType();
++        }
++        return node;
++    }
++
++    /*
++    /**********************************************************************
++    /* Std method overrides
++    /**********************************************************************
++     */
++
++    @Override
++    public boolean equals(Object o) {
++        if (o == this) return true;
++        return (o instanceof NullsTree other)
++                && (_nulls == other._nulls)
++                && Objects.equals(_content, other._content)
++                && Objects.equals(_key, other._key);
++    }
++
++    @Override
++    public int hashCode() {
++        return Objects.hash(_nulls, _content, _key);
++    }
++
++    @Override
++    public String toString() {
++        StringBuilder sb = new StringBuilder("NullsTree(nulls=").append(_nulls);
++        if (_content != null) {
++            sb.append(",content=").append(_content);
++        }
++        if (_key != null) {
++            sb.append(",key=").append(_key);
++        }
++        return sb.append(')').toString();
++    }
++}
+diff --git a/src/main/java/tools/jackson/databind/introspect/POJOPropertyBuilder.java b/src/main/java/tools/jackson/databind/introspect/POJOPropertyBuilder.java
+index b9a3a91d5..fdf51fe1d 100644
+--- a/src/main/java/tools/jackson/databind/introspect/POJOPropertyBuilder.java
++++ b/src/main/java/tools/jackson/databind/introspect/POJOPropertyBuilder.java
+@@ -272,6 +272,7 @@ public class POJOPropertyBuilder
+         boolean needMerge = true;
+         Nulls valueNulls = null;
+         Nulls contentNulls = null;
++        NullsTree nullsTree = null;
+ 
+         // Slightly confusing: first, annotations should be accessed via primary member
+         // (mutator); but accessor is needed for actual merge operation. So
+@@ -296,6 +297,18 @@ public class POJOPropertyBuilder
+                 valueNulls = setterInfo.nonDefaultValueNulls();
+                 contentNulls = setterInfo.nonDefaultContentNulls();
+             }
++            // If not, handling for type structure of the property?
++            nullsTree = _annotationIntrospector.findNullsTree(_config, primary);
++            if (nullsTree != null) {
++                if (valueNulls == null) {
++                    valueNulls = nullsTree.getNulls();
++                }
++                nullsTree = nullsTree.skipReferences(_typeOf(primary));
++                // explicit "content nulls" of the property has precedence over tree
++                if ((contentNulls != null) && (nullsTree != null)) {
++                    nullsTree = nullsTree.withoutContentNulls();
++                }
++            }
+             // If not, config override?
+             // 25-Oct-2016, tatu: Either this, or type of accessor...
+             if (needMerge || (valueNulls == null) || (contentNulls == null)) {
+@@ -342,6 +355,9 @@ public class POJOPropertyBuilder
+         if ((valueNulls != null) || (contentNulls != null)) {
+             metadata = metadata.withNulls(valueNulls, contentNulls);
+         }
++        if ((nullsTree != null) && !nullsTree.isEmpty()) {
++            metadata = metadata.withNullsTree(nullsTree);
++        }
+         return metadata;
+     }
+ 
+@@ -1520,6 +1536,16 @@ public class POJOPropertyBuilder
+         return m.getType().getRawClass();
+     }
+ 
++    // Same as _rawTypeOf() but for full type
++    private JavaType _typeOf(AnnotatedMember m) {
++        if (m instanceof AnnotatedMethod meh) {
++            if (meh.getParameterCount() > 0) {
++                return meh.getParameterType(0);
++            }
++        }
++        return m.getType();
++    }
++
+     /*
+     /**********************************************************
+     /* Helper classes
+diff --git a/src/test/java/tools/jackson/databind/deser/filter/NullsTreeTypeUseTest.java b/src/test/java/tools/jackson/databind/deser/filter/NullsTreeTypeUseTest.java
+new file mode 100644
+index 000000000..fbab39c97
+--- /dev/null
++++ b/src/test/java/tools/jackson/databind/deser/filter/NullsTreeTypeUseTest.java
+@@ -0,0 +1,436 @@
++package tools.jackson.databind.deser.filter;
++
++import java.lang.annotation.ElementType;
++import java.lang.annotation.Retention;
++import java.lang.annotation.RetentionPolicy;
++import java.lang.annotation.Target;
++import java.lang.reflect.AnnotatedArrayType;
++import java.lang.reflect.AnnotatedParameterizedType;
++import java.lang.reflect.AnnotatedType;
++import java.lang.reflect.Executable;
++import java.lang.reflect.Method;
++import java.lang.reflect.ParameterizedType;
++import java.util.*;
++
++import org.junit.jupiter.api.Test;
++
++import com.fasterxml.jackson.annotation.*;
++
++import tools.jackson.databind.*;
++import tools.jackson.databind.annotation.JsonDeserialize;
++import tools.jackson.databind.cfg.MapperConfig;
++import tools.jackson.databind.exc.InvalidNullException;
++import tools.jackson.databind.introspect.*;
++import tools.jackson.databind.util.StdConverter;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import static tools.jackson.databind.testutil.DatabindTestUtil.*;
++
++/**
++ * Tests for {@link AnnotationIntrospector#findNullsTree}: handling of {@code null}s for
++ * any level of nested structured types. Handling is derived from a type annotation
++ * (similar to what nullability annotations of various libraries look like), to verify
++ * that information can be provided from type structure of a member alone.
++ */
++public class NullsTreeTypeUseTest
++{
++    @Target(ElementType.TYPE_USE)
++    @Retention(RetentionPolicy.RUNTIME)
++    @interface NonNull { }
++
++    // Introspector that makes `null` fail for every type annotated with `@NonNull`,
++    // and specifies nothing for other types
++    static class TypeUseNullsIntrospector extends NopAnnotationIntrospector
++    {
++        private static final long serialVersionUID = 1L;
++
++        @Override
++        public NullsTree findNullsTree(MapperConfig<?> config, Annotated a) {
++            AnnotatedType type = _valueTypeOf(a);
++            return (type == null) ? null : _treeFor(type);
++        }
++
++        private AnnotatedType _valueTypeOf(Annotated a)
++        {
++            if (a instanceof AnnotatedField f) {
++                return f.getAnnotated().getAnnotatedType();
++            }
++            if (a instanceof AnnotatedParameter p) {
++                Executable owner = (Executable) p.getOwner().getAnnotated();
++                return owner.getAnnotatedParameterTypes()[p.getIndex()];
++            }
++            if (a instanceof AnnotatedMethod m) {
++                Method method = m.getAnnotated();
++                int paramCount = method.getParameterCount();
++                // getter used as setter
++                if (paramCount == 0) {
++                    return method.getAnnotatedReturnType();
++                }
++                // setter (1 parameter), "any setter" (2 parameters): value is the last one
++                return method.getAnnotatedParameterTypes()[paramCount - 1];
++            }
++            return null;
++        }
++
++        private NullsTree _treeFor(AnnotatedType type)
++        {
++            Nulls nulls = type.isAnnotationPresent(NonNull.class) ? Nulls.FAIL : null;
++            NullsTree content = null;
++            NullsTree key = null;
++
++            if (type instanceof AnnotatedArrayType arrayType) {
++                content = _treeFor(arrayType.getAnnotatedGenericComponentType());
++            } else if (type instanceof AnnotatedParameterizedType paramType) {
++                // NOTE: simplified; types here declare key (if any) and content
++                // types directly as their type parameters
++                AnnotatedType[] args = paramType.getAnnotatedActualTypeArguments();
++                Class<?> raw = (Class<?>) ((ParameterizedType) paramType.getType()).getRawType();
++                if (Map.class.isAssignableFrom(raw) || Map.Entry.class.isAssignableFrom(raw)) {
++                    key = _treeFor(args[0]);
++                    content = _treeFor(args[1]);
++                } else if (args.length == 1) {
++                    content = _treeFor(args[0]);
++                }
++            }
++            return NullsTree.construct(nulls, content, key);
++        }
++    }
++
++    /*
++    /**********************************************************
++    /* Value types
++    /**********************************************************
++     */
++
++    record BothNonNull(List<@NonNull List<@NonNull Integer>> v) { }
++
++    record OuterNonNull(List<@NonNull List<Integer>> v) { }
++
++    record InnerNonNull(List<List<@NonNull Integer>> v) { }
++
++    record NeitherNonNull(List<List<Integer>> v) { }
++
++    record DeepMaps(Map<String, List<Map<String, @NonNull Integer>>> v) { }
++
++    static class Arrays2D {
++        // inner arrays may not be null, but their elements can
++        public Integer [] @NonNull [] innerArrays;
++
++        // inner arrays may be null, but their elements can not
++        public @NonNull Integer [] [] elements;
++    }
++
++    record EntryWithList(Map.Entry<String, List<@NonNull Integer>> v) { }
++
++    record ListOfEntries(List<Map.Entry<String, @NonNull Integer>> v) { }
++
++    record OptionalOfList(Optional<List<@NonNull Integer>> v) { }
++
++    record OptionalOfNonNullList(Optional<@NonNull List<Integer>> v) { }
++
++    record ListOfOptionalLists(List<Optional<List<@NonNull Integer>>> v) { }
++
++    record ListOfNonNullOptionals(List<@NonNull Optional<List<Integer>>> v) { }
++
++    static class ValueNulls {
++        public @NonNull String nonNull;
++        public String nullable;
++    }
++
++    static class ExplicitSkip {
++        @JsonSetter(contentNulls = Nulls.SKIP)
++        public List<@NonNull Integer> v;
++    }
++
++    static class ExplicitSkipNested {
++        @JsonSetter(contentNulls = Nulls.SKIP)
++        public List<List<@NonNull Integer>> v;
++    }
++
++    static class AnySetterField {
++        @JsonAnySetter
++        public Map<String, List<@NonNull Integer>> any = new LinkedHashMap<>();
++    }
++
++    static class AnySetterFieldNonNullValues {
++        @JsonAnySetter
++        public Map<String, @NonNull List<Integer>> any = new LinkedHashMap<>();
++    }
++
++    static class AnySetterMethod {
++        final Map<String, List<Integer>> any = new LinkedHashMap<>();
++
++        @JsonAnySetter
++        public void set(String key, List<@NonNull Integer> value) {
++            any.put(key, value);
++        }
++    }
++
++    static class DelegatingBean {
++        final List<List<Integer>> v;
++
++        @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
++        DelegatingBean(List<List<@NonNull Integer>> v) {
++            this.v = v;
++        }
++    }
++
++    static class SetterBean {
++        List<List<Integer>> v;
++
++        public void setV(List<List<@NonNull Integer>> v) {
++            this.v = v;
++        }
++    }
++
++    // Converter that makes input with `null`s valid for target type
++    static class NullsRemovingConverter
++        extends StdConverter<List<List<Integer>>, List<List<Integer>>>
++    {
++        @Override
++        public List<List<Integer>> convert(List<List<Integer>> value) {
++            List<List<Integer>> result = new ArrayList<>();
++            for (List<Integer> inner : value) {
++                List<Integer> converted = new ArrayList<>();
++                if (inner != null) {
++                    for (Integer i : inner) {
++                        converted.add((i == null) ? 47 : i);
++                    }
++                }
++                result.add(converted);
++            }
++            return result;
++        }
++    }
++
++    static class ConvertedProperty {
++        @JsonDeserialize(converter = NullsRemovingConverter.class)
++        public List<@NonNull List<@NonNull Integer>> v;
++    }
++
++    static class TypedContent {
++        @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.WRAPPER_ARRAY)
++        @JsonSubTypes(@JsonSubTypes.Type(value = ArrayList.class, name = "list"))
++        public List<List<@NonNull Integer>> elementsNonNull;
++
++        @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.WRAPPER_ARRAY)
++        @JsonSubTypes(@JsonSubTypes.Type(value = ArrayList.class, name = "list"))
++        public List<@NonNull List<Integer>> listsNonNull;
++    }
++
++    /*
++    /**********************************************************
++    /* Test methods
++    /**********************************************************
++     */
++
++    private final ObjectMapper MAPPER = _mapperBuilder().build();
++
++    private static tools.jackson.databind.json.JsonMapper.Builder _mapperBuilder() {
++        return jsonMapperBuilder()
++                .annotationIntrospector(AnnotationIntrospector.pair(
++                        new JacksonAnnotationIntrospector(), new TypeUseNullsIntrospector()));
++    }
++
++    @Test
++    public void nestedListBothLevels() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"v\":[null]}", BothNonNull.class);
++        _verifyFail(MAPPER, "{\"v\":[[null]]}", BothNonNull.class);
++        assertEquals(List.of(List.of(1)),
++                MAPPER.readValue("{\"v\":[[1]]}", BothNonNull.class).v());
++    }
++
++    @Test
++    public void nestedListOuterLevelOnly() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"v\":[null]}", OuterNonNull.class);
++        assertEquals(List.of(Collections.singletonList(null)),
++                MAPPER.readValue("{\"v\":[[null]]}", OuterNonNull.class).v());
++    }
++
++    @Test
++    public void nestedListInnerLevelOnly() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"v\":[[null]]}", InnerNonNull.class);
++        // existing inner List is checked even if there are `null`s for other ones
++        _verifyFail(MAPPER, "{\"v\":[null,[null]]}", InnerNonNull.class);
++        assertEquals(Arrays.asList(null, List.of(1)),
++                MAPPER.readValue("{\"v\":[null,[1]]}", InnerNonNull.class).v());
++    }
++
++    @Test
++    public void nestedListNeitherLevel() throws Exception
++    {
++        assertEquals(Arrays.asList(null, Collections.singletonList(null)),
++                MAPPER.readValue("{\"v\":[null,[null]]}", NeitherNonNull.class).v());
++    }
++
++    @Test
++    public void deeplyNestedMaps() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"v\":{\"a\":[{\"b\":null}]}}", DeepMaps.class);
++
++        DeepMaps result = MAPPER.readValue("{\"v\":{\"a\":[null,{\"b\":1}],\"c\":null}}",
++                DeepMaps.class);
++        assertEquals(Arrays.asList(null, Map.of("b", 1)), result.v().get("a"));
++        assertTrue(result.v().containsKey("c"));
++        assertNull(result.v().get("c"));
++    }
++
++    @Test
++    public void nestedArrays() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"innerArrays\":[null]}", Arrays2D.class);
++        Arrays2D result = MAPPER.readValue("{\"innerArrays\":[[null]]}", Arrays2D.class);
++        assertArrayEquals(new Integer[][] { { null } }, result.innerArrays);
++
++        _verifyFail(MAPPER, "{\"elements\":[[null]]}", Arrays2D.class);
++        result = MAPPER.readValue("{\"elements\":[null,[1]]}", Arrays2D.class);
++        assertArrayEquals(new Integer[][] { null, { 1 } }, result.elements);
++    }
++
++    @Test
++    public void mapEntries() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"v\":{\"k\":[null]}}", EntryWithList.class);
++        assertNull(MAPPER.readValue("{\"v\":{\"k\":null}}", EntryWithList.class).v().getValue());
++
++        _verifyFail(MAPPER, "{\"v\":[{\"k\":null}]}", ListOfEntries.class);
++        assertEquals(Arrays.asList(null, Map.entry("k", 1)),
++                MAPPER.readValue("{\"v\":[null,{\"k\":1}]}", ListOfEntries.class).v());
++    }
++
++    @Test
++    public void referenceTypes() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"v\":[null]}", OptionalOfList.class);
++        assertEquals(Optional.of(List.of(1)),
++                MAPPER.readValue("{\"v\":[1]}", OptionalOfList.class).v());
++
++        // what is specified for referenced value does not apply to its content
++        assertEquals(Optional.of(Collections.singletonList(null)),
++                MAPPER.readValue("{\"v\":[null]}", OptionalOfNonNullList.class).v());
++
++        _verifyFail(MAPPER, "{\"v\":[[null]]}", ListOfOptionalLists.class);
++        assertEquals(List.of(Optional.empty(), Optional.of(List.of(1))),
++                MAPPER.readValue("{\"v\":[null,[1]]}", ListOfOptionalLists.class).v());
++
++        _verifyFail(MAPPER, "{\"v\":[null]}", ListOfNonNullOptionals.class);
++        assertEquals(List.of(Optional.of(Collections.singletonList(null))),
++                MAPPER.readValue("{\"v\":[[null]]}", ListOfNonNullOptionals.class).v());
++    }
++
++    @Test
++    public void valueItself() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"nonNull\":null}", ValueNulls.class);
++        assertNull(MAPPER.readValue("{\"nullable\":null}", ValueNulls.class).nullable);
++    }
++
++    @Test
++    public void explicitSettingOfPropertyHasPrecedence() throws Exception
++    {
++        assertEquals(List.of(1, 2),
++                MAPPER.readValue("{\"v\":[1,null,2]}", ExplicitSkip.class).v);
++
++        // but only applies to immediate content
++        assertEquals(List.of(List.of(1)),
++                MAPPER.readValue("{\"v\":[null,[1]]}", ExplicitSkipNested.class).v);
++        _verifyFail(MAPPER, "{\"v\":[[null]]}", ExplicitSkipNested.class);
++    }
++
++    @Test
++    public void treeHasPrecedenceOverConfigOverride() throws Exception
++    {
++        ObjectMapper mapper = _mapperBuilder()
++                .withConfigOverride(List.class,
++                        o -> o.setNullHandling(JsonSetter.Value.forContentNulls(Nulls.SKIP)))
++                .build();
++        _verifyFail(mapper, "{\"v\":[[null]]}", InnerNonNull.class);
++        // Config Override still used for levels tree specifies nothing for
++        assertEquals(List.of(List.of(1)),
++                mapper.readValue("{\"v\":[null,[1]]}", InnerNonNull.class).v());
++        assertEquals(List.of(List.of()),
++                mapper.readValue("{\"v\":[null,[null]]}", NeitherNonNull.class).v());
++    }
++
++    @Test
++    public void treeHasPrecedenceOverGlobalDefault() throws Exception
++    {
++        ObjectMapper mapper = _mapperBuilder()
++                .changeDefaultNullHandling(n -> n.withContentNulls(Nulls.SKIP))
++                .build();
++        _verifyFail(mapper, "{\"v\":[null]}", OuterNonNull.class);
++        assertEquals(List.of(List.of()),
++                mapper.readValue("{\"v\":[[null]]}", OuterNonNull.class).v());
++    }
++
++    @Test
++    public void anySetters() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"a\":[null]}", AnySetterField.class);
++        assertNull(MAPPER.readValue("{\"a\":null}", AnySetterField.class).any.get("a"));
++
++        _verifyFail(MAPPER, "{\"a\":null}", AnySetterFieldNonNullValues.class);
++        assertEquals(Collections.singletonList(null),
++                MAPPER.readValue("{\"a\":[null]}", AnySetterFieldNonNullValues.class).any.get("a"));
++
++        _verifyFail(MAPPER, "{\"a\":[null]}", AnySetterMethod.class);
++        assertNull(MAPPER.readValue("{\"a\":null}", AnySetterMethod.class).any.get("a"));
++    }
++
++    @Test
++    public void delegatingCreator() throws Exception
++    {
++        _verifyFail(MAPPER, "[[null]]", DelegatingBean.class);
++        assertEquals(Arrays.asList(null, List.of(1)),
++                MAPPER.readValue("[null,[1]]", DelegatingBean.class).v);
++    }
++
++    @Test
++    public void setterMethod() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"v\":[[null]]}", SetterBean.class);
++        assertEquals(Arrays.asList(null, List.of(1)),
++                MAPPER.readValue("{\"v\":[null,[1]]}", SetterBean.class).v);
++    }
++
++    // Tree is for type of the property: not to be used for what converter takes as input
++    // (NOTE: no test for "content converter", as one with structured input type
++    // fails with StackOverflowError regardless of tree)
++    @Test
++    public void notUsedForInputOfConverter() throws Exception
++    {
++        assertEquals(List.of(List.of(), List.of(47, 1)),
++                MAPPER.readValue("{\"v\":[null,[null,1]]}", ConvertedProperty.class).v);
++    }
++
++    @Test
++    public void polymorphicContent() throws Exception
++    {
++        _verifyFail(MAPPER, "{\"elementsNonNull\":[[\"list\",[null]]]}", TypedContent.class);
++        assertEquals(Arrays.asList(null, List.of(1)),
++                MAPPER.readValue("{\"elementsNonNull\":[null,[\"list\",[1]]]}", TypedContent.class)
++                    .elementsNonNull);
++
++        _verifyFail(MAPPER, "{\"listsNonNull\":[null]}", TypedContent.class);
++        assertEquals(List.of(Collections.singletonList(null)),
++                MAPPER.readValue("{\"listsNonNull\":[[\"list\",[null]]]}", TypedContent.class)
++                    .listsNonNull);
++    }
++
++    // Without introspector that provides tree, nothing changes
++    @Test
++    public void nothingWithoutTree() throws Exception
++    {
++        ObjectMapper mapper = jsonMapperBuilder().build();
++        assertEquals(Arrays.asList(null, Collections.singletonList(null)),
++                mapper.readValue("{\"v\":[null,[null]]}", BothNonNull.class).v());
++    }
++
++    private void _verifyFail(ObjectMapper mapper, String json, Class<?> type) {
++        assertThrows(InvalidNullException.class, () -> mapper.readValue(json, type));
++    }
++}
+diff --git a/src/test/java/tools/jackson/databind/introspect/NullsTreeTest.java b/src/test/java/tools/jackson/databind/introspect/NullsTreeTest.java
+new file mode 100644
+index 000000000..0aa1ae898
+--- /dev/null
++++ b/src/test/java/tools/jackson/databind/introspect/NullsTreeTest.java
+@@ -0,0 +1,154 @@
++package tools.jackson.databind.introspect;
++
++import java.util.List;
++import java.util.Optional;
++
++import org.junit.jupiter.api.Test;
++
++import com.fasterxml.jackson.annotation.Nulls;
++
++import tools.jackson.core.type.TypeReference;
++import tools.jackson.databind.AnnotationIntrospector;
++import tools.jackson.databind.JavaType;
++import tools.jackson.databind.cfg.MapperConfig;
++import tools.jackson.databind.type.TypeFactory;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import static tools.jackson.databind.testutil.DatabindTestUtil.*;
++
++public class NullsTreeTest
++{
++    static class FixedTreeIntrospector extends NopAnnotationIntrospector
++    {
++        private static final long serialVersionUID = 1L;
++
++        private final NullsTree _tree;
++
++        FixedTreeIntrospector(NullsTree tree) {
++            _tree = tree;
++        }
++
++        @Override
++        public NullsTree findNullsTree(MapperConfig<?> config, Annotated a) {
++            return _tree;
++        }
++    }
++
++    private static NullsTree leaf(Nulls nulls) {
++        return NullsTree.construct(nulls, null, null);
++    }
++
++    @Test
++    public void constructionNormalizes()
++    {
++        assertSame(NullsTree.empty(), NullsTree.construct(null, null, null));
++        assertSame(NullsTree.empty(), NullsTree.construct(Nulls.DEFAULT, null, null));
++        assertSame(NullsTree.empty(),
++                NullsTree.construct(null, NullsTree.empty(), NullsTree.empty()));
++        assertTrue(NullsTree.empty().isEmpty());
++
++        NullsTree tree = NullsTree.construct(Nulls.FAIL, leaf(Nulls.SKIP), NullsTree.empty());
++        assertFalse(tree.isEmpty());
++        assertEquals(Nulls.FAIL, tree.getNulls());
++        assertEquals(Nulls.SKIP, tree.findContentNulls());
++        assertNull(tree.getKey());
++        assertNull(tree.getContent().getContent());
++        assertNull(leaf(Nulls.FAIL).findContentNulls());
++    }
++
++    @Test
++    public void equality()
++    {
++        NullsTree tree = NullsTree.construct(Nulls.FAIL, leaf(Nulls.SKIP), null);
++        assertEquals(tree, NullsTree.construct(Nulls.FAIL, leaf(Nulls.SKIP), null));
++        assertEquals(tree.hashCode(), NullsTree.construct(Nulls.FAIL, leaf(Nulls.SKIP), null).hashCode());
++        assertNotEquals(tree, tree.withKey(leaf(Nulls.FAIL)));
++        assertNotEquals(tree, tree.withContent(null));
++        assertNotEquals(tree, tree.withNulls(null));
++    }
++
++    @Test
++    public void mergeIsPerLevel()
++    {
++        NullsTree base = NullsTree.construct(Nulls.SKIP,
++                NullsTree.construct(Nulls.SKIP, leaf(Nulls.SKIP), null),
++                leaf(Nulls.SKIP));
++        NullsTree overrides = NullsTree.construct(null,
++                NullsTree.construct(Nulls.FAIL, null, null),
++                null);
++
++        NullsTree merged = base.withOverrides(overrides);
++        assertEquals(Nulls.SKIP, merged.getNulls());
++        assertEquals(Nulls.FAIL, merged.findContentNulls());
++        assertEquals(Nulls.SKIP, merged.getContent().findContentNulls());
++        assertEquals(Nulls.SKIP, merged.getKey().getNulls());
++
++        assertSame(base, NullsTree.merge(base, null));
++        assertSame(base, NullsTree.merge(base, NullsTree.empty()));
++        assertSame(overrides, NullsTree.merge(null, overrides));
++        assertNull(NullsTree.merge(null, null));
++    }
++
++    @Test
++    public void withoutContentNulls()
++    {
++        NullsTree tree = NullsTree.construct(Nulls.FAIL,
++                NullsTree.construct(Nulls.FAIL, leaf(Nulls.FAIL), null), null);
++        NullsTree result = tree.withoutContentNulls();
++        assertEquals(Nulls.FAIL, result.getNulls());
++        assertNull(result.findContentNulls());
++        assertEquals(Nulls.FAIL, result.getContent().findContentNulls());
++
++        assertSame(result, result.withoutContentNulls());
++    }
++
++    @Test
++    public void skipReferences()
++    {
++        final TypeFactory tf = defaultTypeFactory();
++        JavaType listType = tf.constructType(new TypeReference<List<String>>() { });
++        JavaType optType = tf.constructType(new TypeReference<Optional<Optional<List<String>>>>() { });
++
++        NullsTree forList = leaf(Nulls.SKIP);
++        NullsTree tree = NullsTree.construct(Nulls.FAIL,
++                NullsTree.construct(Nulls.FAIL, forList, null), null);
++
++        assertSame(tree, tree.skipReferences(listType));
++        assertSame(forList, tree.skipReferences(optType));
++        // nothing specified for referenced type
++        assertNull(leaf(Nulls.FAIL).skipReferences(optType));
++    }
++
++    @Test
++    public void pairMergesWithPrimaryOverriding()
++    {
++        NullsTree primary = NullsTree.construct(null, leaf(Nulls.FAIL), null);
++        NullsTree secondary = NullsTree.construct(Nulls.SKIP,
++                NullsTree.construct(Nulls.SKIP, leaf(Nulls.SKIP), null), null);
++
++        AnnotationIntrospector pair = AnnotationIntrospector.pair(
++                new FixedTreeIntrospector(primary), new FixedTreeIntrospector(secondary));
++        NullsTree merged = pair.findNullsTree(null, null);
++        assertEquals(Nulls.SKIP, merged.getNulls());
++        assertEquals(Nulls.FAIL, merged.findContentNulls());
++        assertEquals(Nulls.SKIP, merged.getContent().findContentNulls());
++
++        // and nothing specified by either
++        pair = AnnotationIntrospector.pair(
++                new FixedTreeIntrospector(null), new FixedTreeIntrospector(null));
++        assertNull(pair.findNullsTree(null, null));
++
++        // nor by default
++        assertNull(new JacksonAnnotationIntrospector().findNullsTree(null, null));
++    }
++
++    @Test
++    public void jdkSerializationKeepsEmptyCanonical() throws Exception
++    {
++        assertSame(NullsTree.empty(), jdkDeserialize(jdkSerialize(NullsTree.empty())));
++
++        NullsTree tree = NullsTree.construct(Nulls.FAIL, leaf(Nulls.SKIP), leaf(Nulls.AS_EMPTY));
++        assertEquals(tree, jdkDeserialize(jdkSerialize(tree)));
++    }
++}

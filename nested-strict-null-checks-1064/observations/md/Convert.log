@@ -1,0 +1,9 @@
+conv=[[47]]
+whole-conv=InvalidNullException
+conv-ok=[[1]]
+default=InvalidNullException
+any-leaf={key=[null]}
+any-outer={key=null}
+typeid=InvalidNullException
+md-copy=([[1]], [FAIL])
+off-conv=[[47]]

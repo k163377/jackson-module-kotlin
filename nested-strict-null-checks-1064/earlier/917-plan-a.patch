@@ -1,0 +1,574 @@
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/Extensions.kt b/src/main/kotlin/tools/jackson/module/kotlin/Extensions.kt
+index 12be7867..43a3102b 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/Extensions.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/Extensions.kt
+@@ -25,6 +25,7 @@ import java.math.BigInteger
+ import java.net.URL
+ import java.util.function.Consumer
+ import kotlin.reflect.KClass
++import kotlin.reflect.typeOf
+ 
+ fun kotlinModule(initializer: KotlinModule.Builder.() -> Unit = {}): KotlinModule {
+     val builder = KotlinModule.Builder()
+@@ -56,6 +57,27 @@ fun jacksonMapperBuilder(initializer: KotlinModule.Builder.() -> Unit = {}): Jso
+ 
+ inline fun <reified T> jacksonTypeRef(): TypeReference<T> = object : TypeReference<T>() {}
+ 
++/**
++ * [ObjectReader] for [T] with the call-site [kotlin.reflect.KType] attached as a per-call attribute,
++ * so that the null check on creator arguments can take the type arguments specified
++ * at the call site into account.
++ * See [KotlinFeature.UseUpperBoundsForTypeParameterNullability] for details.
++ *
++ * Note: compared to calling `readValue(src, jacksonTypeRef<T>())` directly, this creates
++ * an additional [ObjectReader] and a [kotlin.reflect.KType] per call.
++ * If this overhead turns out to be a problem, consider providing a way to skip the capture.
++ */
++@PublishedApi
++internal inline fun <reified T> ObjectMapper.readerWithCallSiteKType(): ObjectReader =
++    readerFor(jacksonTypeRef<T>()).withAttribute(CallSiteKTypeAttributeKey, typeOf<T>())
++
++/**
++ * A [forType] variant of [readerWithCallSiteKType].
++ */
++@PublishedApi
++internal inline fun <reified T> ObjectReader.forTypeWithCallSiteKType(): ObjectReader =
++    forType(jacksonTypeRef<T>()).withAttribute(CallSiteKTypeAttributeKey, typeOf<T>())
++
+ @PublishedApi
+ internal inline fun <reified T> Any?.checkTypeMismatch(): T {
+     // Basically, this check assumes that T is non-null and the value is null.
+@@ -79,7 +101,7 @@ internal inline fun <reified T> Any?.checkTypeMismatch(): T {
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectMapper].
+  */
+-inline fun <reified T> ObjectMapper.readValue(jp: JsonParser): T = readValue(jp, jacksonTypeRef<T>())
++inline fun <reified T> ObjectMapper.readValue(jp: JsonParser): T = readerWithCallSiteKType<T>().readValue<T>(jp)
+     .checkTypeMismatch()
+ /**
+  * Shorthand for [ObjectMapper.readValues].
+@@ -88,7 +110,7 @@ inline fun <reified T> ObjectMapper.readValue(jp: JsonParser): T = readValue(jp,
+  *   due to an incorrect customization to [ObjectMapper].
+  */
+ inline fun <reified T> ObjectMapper.readValues(jp: JsonParser): MappingIterator<T> {
+-    val values = readValues(jp, jacksonTypeRef<T>())
++    val values = readerWithCallSiteKType<T>().readValues<T>(jp)
+ 
+     return object : MappingIterator<T>(values) {
+         override fun nextValue(): T = super.nextValue().checkTypeMismatch()
+@@ -101,14 +123,15 @@ inline fun <reified T> ObjectMapper.readValues(jp: JsonParser): MappingIterator<
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectMapper].
+  */
+-inline fun <reified T> ObjectMapper.readValue(src: File): T = readValue(src, jacksonTypeRef<T>()).checkTypeMismatch()
++inline fun <reified T> ObjectMapper.readValue(src: File): T = readerWithCallSiteKType<T>().readValue<T>(src)
++    .checkTypeMismatch()
+ /**
+  * Shorthand for [ObjectMapper.readValue].
+  * @throws DatabindException Especially if [T] is non-null and the value read is null.
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectMapper].
+  */
+-inline fun <reified T> ObjectMapper.readValue(content: String): T = readValue(content, jacksonTypeRef<T>())
++inline fun <reified T> ObjectMapper.readValue(content: String): T = readerWithCallSiteKType<T>().readValue<T>(content)
+     .checkTypeMismatch()
+ /**
+  * Shorthand for [ObjectMapper.readValue].
+@@ -116,14 +139,15 @@ inline fun <reified T> ObjectMapper.readValue(content: String): T = readValue(co
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectMapper].
+  */
+-inline fun <reified T> ObjectMapper.readValue(src: Reader): T = readValue(src, jacksonTypeRef<T>()).checkTypeMismatch()
++inline fun <reified T> ObjectMapper.readValue(src: Reader): T = readerWithCallSiteKType<T>().readValue<T>(src)
++    .checkTypeMismatch()
+ /**
+  * Shorthand for [ObjectMapper.readValue].
+  * @throws DatabindException Especially if [T] is non-null and the value read is null.
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectMapper].
+  */
+-inline fun <reified T> ObjectMapper.readValue(src: InputStream): T = readValue(src, jacksonTypeRef<T>())
++inline fun <reified T> ObjectMapper.readValue(src: InputStream): T = readerWithCallSiteKType<T>().readValue<T>(src)
+     .checkTypeMismatch()
+ /**
+  * Shorthand for [ObjectMapper.readValue].
+@@ -131,7 +155,7 @@ inline fun <reified T> ObjectMapper.readValue(src: InputStream): T = readValue(s
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectMapper].
+  */
+-inline fun <reified T> ObjectMapper.readValue(src: ByteArray): T = readValue(src, jacksonTypeRef<T>())
++inline fun <reified T> ObjectMapper.readValue(src: ByteArray): T = readerWithCallSiteKType<T>().readValue<T>(src)
+     .checkTypeMismatch()
+ 
+ /**
+@@ -140,7 +164,8 @@ inline fun <reified T> ObjectMapper.readValue(src: ByteArray): T = readValue(src
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectMapper].
+  */
+-inline fun <reified T> ObjectMapper.treeToValue(n: JsonNode): T = readValue(this.treeAsTokens(n), jacksonTypeRef<T>())
++inline fun <reified T> ObjectMapper.treeToValue(n: JsonNode): T = readerWithCallSiteKType<T>()
++    .readValue<T>(this.treeAsTokens(n))
+     .checkTypeMismatch()
+ /**
+  * Shorthand for [ObjectMapper.convertValue].
+@@ -148,6 +173,8 @@ inline fun <reified T> ObjectMapper.treeToValue(n: JsonNode): T = readValue(this
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectMapper].
+  */
++// The call-site KType is not captured here
++// because ObjectMapper.convertValue does not have a way to pass per-call attributes.
+ inline fun <reified T> ObjectMapper.convertValue(from: Any?): T = convertValue(from, jacksonTypeRef<T>())
+     .checkTypeMismatch()
+ 
+@@ -157,7 +184,7 @@ inline fun <reified T> ObjectMapper.convertValue(from: Any?): T = convertValue(f
+  *   Other cases where the read value is of a different type than [T]
+  *   due to an incorrect customization to [ObjectReader].
+  */
+-inline fun <reified T> ObjectReader.readValueTyped(jp: JsonParser): T = forType(jacksonTypeRef<T>()).readValue<T>(jp)
++inline fun <reified T> ObjectReader.readValueTyped(jp: JsonParser): T = forTypeWithCallSiteKType<T>().readValue<T>(jp)
+     .checkTypeMismatch()
+ /**
+  * Shorthand for [ObjectReader.readValues].
+@@ -166,13 +193,14 @@ inline fun <reified T> ObjectReader.readValueTyped(jp: JsonParser): T = forType(
+  *   due to an incorrect customization to [ObjectReader].
+  */
+ inline fun <reified T> ObjectReader.readValuesTyped(jp: JsonParser): Iterator<T> {
+-    val values = readValues(jp, jacksonTypeRef<T>())
++    val values = forTypeWithCallSiteKType<T>().readValues<T>(jp)
+ 
+     return object : Iterator<T> by values {
+         override fun next(): T = values.next().checkTypeMismatch<T>()
+     }
+ }
+-inline fun <reified T> ObjectReader.treeToValue(n: JsonNode): T? = forType(jacksonTypeRef<T>()).readValue(this.treeAsTokens(n))
++inline fun <reified T> ObjectReader.treeToValue(n: JsonNode): T? = forTypeWithCallSiteKType<T>()
++    .readValue(this.treeAsTokens(n))
+ 
+ inline fun <reified T, reified U> JsonMapper.Builder.addMixIn(): JsonMapper.Builder = this.addMixIn(T::class.java, U::class.java)
+ inline fun <M : MapperBuilder<*, M>, reified T, reified U> M.addMixIn(): M = this.addMixIn(T::class.java, U::class.java)
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/InternalCommons.kt b/src/main/kotlin/tools/jackson/module/kotlin/InternalCommons.kt
+index 2c04c1af..70513e13 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/InternalCommons.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/InternalCommons.kt
+@@ -2,6 +2,7 @@ package tools.jackson.module.kotlin
+ 
+ import com.fasterxml.jackson.annotation.JsonCreator
+ import tools.jackson.core.JacksonException
++import tools.jackson.databind.JavaType
+ import tools.jackson.databind.util.ClassUtil
+ import java.lang.invoke.MethodHandle
+ import java.lang.invoke.MethodHandles
+@@ -12,6 +13,7 @@ import java.util.*
+ import kotlin.reflect.KClass
+ import kotlin.reflect.KType
+ import kotlin.reflect.KTypeParameter
++import kotlin.reflect.KTypeProjection
+ import kotlin.reflect.full.createType
+ import kotlin.reflect.full.isSubtypeOf
+ import kotlin.reflect.full.memberProperties
+@@ -66,6 +68,54 @@ internal fun KType.isNullable(considerTypeParameterUpperBounds: Boolean): Boolea
+     else -> false
+ }
+ 
++// Key of the per-call attribute that holds the KType specified at the call site of extensions
++// with a reified type parameter such as readValue (i.e. the type with the actual type arguments).
++// Since JavaType does not have the concept of nullability, the KType captured by typeOf is
++// propagated through the attribute and used for null checks on creator arguments.
++@PublishedApi
++internal object CallSiteKTypeAttributeKey
++
++// Determines if this JavaType has the same structure (erasure and type arguments) as the KType.
++// Nullability and variance are ignored because JavaType does not have these concepts
++// (that difference in nullability is exactly what the caller wants to resolve from the KType).
++// A star projection does not match because the type argument cannot be determined from it.
++internal fun JavaType.isRepresentedBy(kType: KType): Boolean {
++    val kClass = kType.classifier as? KClass<*> ?: return false
++
++    // javaObjectType is also compared because a primitive type specified as a type argument
++    // appears as a boxed type in the JavaType.
++    if (rawClass != kClass.java && rawClass != kClass.javaObjectType) return false
++
++    val arguments = kType.arguments
++    if (containedTypeCount() != arguments.size) return false
++
++    return arguments.withIndex().all { (i, projection) ->
++        projection.type?.let { containedType(i).isRepresentedBy(it) } ?: false
++    }
++}
++
++// Determines the nullability of a creator parameter type,
++// taking into account the type arguments specified at the call site.
++// typeParameters/typeArguments must be those of the class to which the creator belongs.
++// If the type is a type parameter that cannot be resolved from them
++// (e.g. an own type parameter of a factory function), the upper bounds are used instead.
++internal fun KType.isNullableConsideringTypeArguments(
++    typeParameters: List<KTypeParameter>,
++    typeArguments: List<KTypeProjection>,
++): Boolean {
++    if (isMarkedNullable) return true
++
++    return when (val classifier = classifier) {
++        is KTypeParameter -> {
++            val actual = typeParameters.indexOf(classifier).takeIf { 0 <= it }?.let { typeArguments[it].type }
++            // The actual type argument cannot be determined for a star projection either,
++            // so the upper bounds are used in that case as well.
++            actual?.isMarkedNullable ?: isNullable(true)
++        }
++        else -> false
++    }
++}
++
+ // Determine if the unbox result of value class is nullable
+ // Note: This determination is for handling nulls according to the bytecode generation pattern
+ // of the value class, such as providing a null serializer to serialize the wrapped null properly.
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
+index 08121893..0927d640 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
+@@ -104,15 +104,31 @@ enum class KotlinFeature(internal val enabledByDefault: Boolean) {
+      * - The null check on contents by [StrictNullChecks]
+      *   (e.g. null contents are allowed for `List<T>`).
+      *
+-     * Note that the type argument specified at the call site cannot be obtained by reflection,
+-     * so the nullability is always resolved from the upper bounds at the declaration site.
++     * In addition, when reading is started by an extension with a reified type parameter
++     * (e.g. `readValue<Dto<String>>(...)`), the type arguments specified at the call site are captured
++     * by [kotlin.reflect.typeOf] and taken into account in the null check on creator arguments
++     * for the root value
++     * (e.g. reading `{"data":null}` or `{}` as `Dto<String>` fails with [InvalidNullException],
++     * while reading them as `Dto<String?>` succeeds).
++     *
++     * Note that the call-site type arguments cannot be obtained in other cases,
++     * and the nullability is resolved from the upper bounds at the declaration site as described above.
+      * This may cause behavior unexpected in terms of the Kotlin type system, as in the following examples.
+      *
+-     * - Null and missing input for `data` are deserialized as `null` without error
+-     *   even if it is deserialized as `Dto<String>`, which may break null safety at the call site.
++     * - For a value nested in the root value (e.g. `Dto<String>` in `Wrapper<Dto<String>>`,
++     *   except when its type is exactly the same as the root value type),
++     *   or when reading is started from a [tools.jackson.core.type.TypeReference]
++     *   or a [tools.jackson.databind.JavaType] directly
++     *   (including `convertValue` and calls made by frameworks),
++     *   null and missing input for `data` are deserialized as `null` without error
++     *   even if the type argument is non-null as in `Dto<String>`,
++     *   which may break null safety at the call site.
++     * - The `required` determination is not changed by the call-site type arguments
++     *   because it is determined statically per property.
+      * - Null contents for a property such as `List<T>` are allowed
+      *   even if it is deserialized with a non-null type argument such as `List<Int>`,
+      *   while they are always rejected by [StrictNullChecks] by default.
++     *   The call-site type arguments are not applied to the content nullability either.
+      *
+      * This feature changes serialization and deserialization behaviors, so please enable it with care.
+      */
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+index e081a5ce..68a8e9e9 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+@@ -23,13 +23,23 @@ internal class KotlinValueInstantiator(
+     private val nullToEmptyCollection: Boolean,
+     private val nullToEmptyMap: Boolean,
+     private val nullIsSameAsDefault: Boolean,
+-    private val useUpperBoundsForTypeParameterNullability: Boolean
++    private val useUpperBoundsForTypeParameterNullability: Boolean,
++    private val valueType: JavaType,
+ ) : StdValueInstantiator(src) {
+     private fun JavaType.requireEmptyValue() =
+         (nullToEmptyCollection && this.isCollectionLikeType) || (nullToEmptyMap && this.isMapLikeType)
+ 
+     private fun KType.isGenericTypeVar() = javaType is TypeVariable<*>
+ 
++    // Determines the nullability of the parameter type
++    // considering the type arguments specified at the call site if they are available.
++    // Note that the results of kotlin-reflect are not cached here to avoid the memory problem
++    // described in #584 (see also the comment on ValueCreator.valueParameters).
++    private fun KType.isNullableParam(callSiteTypeArguments: List<KTypeProjection>?): Boolean =
++        callSiteTypeArguments
++            ?.let { isNullableConsideringTypeArguments(valueType.rawClass.kotlin.typeParameters, it) }
++            ?: isNullable(useUpperBoundsForTypeParameterNullability)
++
+     // If the argument is a value class that wraps nullable and non-null,
+     // and the input is explicit null, the value class is instantiated with null as input.
+     private fun requireValueClassSpecialNullValue(
+@@ -50,6 +60,22 @@ internal class KotlinValueInstantiator(
+         val valueCreator: ValueCreator<*> = cache.valueCreatorFromJava(_withArgsCreator)
+             ?: return super.createFromObjectWith(ctxt, props, buffer)
+ 
++        // Type arguments specified at the call site, or null if they are not captured
++        // or cannot be associated with the type to be instantiated.
++        // Since the deserializer (and this instantiator) is cached and shared per JavaType,
++        // which does not have the concept of nullability, the association must be determined
++        // for each call from the KType propagated through the per-call attribute.
++        // Lazy because it is needed only when a value for a parameter is missing or null.
++        val callSiteTypeArguments: List<KTypeProjection>? by lazy {
++            if (useUpperBoundsForTypeParameterNullability) {
++                (ctxt.getAttribute(CallSiteKTypeAttributeKey) as? KType)
++                    ?.takeIf { valueType.isRepresentedBy(it) }
++                    ?.arguments
++            } else {
++                null
++            }
++        }
++
+         val bucket = valueCreator.generateBucket()
+ 
+         valueCreator.valueParameters.forEachIndexed { idx, paramDef ->
+@@ -74,7 +100,7 @@ internal class KotlinValueInstantiator(
+                 when {
+                     paramDef.isOptional || paramDef.isVararg -> return@forEachIndexed
+                     // do not try to create any object if it is nullable and the value is missing
+-                    paramType.isNullable(useUpperBoundsForTypeParameterNullability) -> null
++                    paramType.isNullableParam(callSiteTypeArguments) -> null
+                     // Primitive types always try to get from a buffer, considering several settings
+                     jsonProp.type.isPrimitive -> buffer.getParameter(ctxt, jsonProp)
+                     // to get suitable "missing" value provided by nullValueProvider
+@@ -92,12 +118,14 @@ internal class KotlinValueInstantiator(
+                     val isMissingAndRequired = isMissing && jsonProp.isRequired
+ 
+                     // If the upper bounds are considered, the null check is also performed
+-                    // for a type parameter whose upper bounds are non-null,
++                    // for a type parameter whose upper bounds are non-null
++                    // (or, if the call-site type arguments are available,
++                    // for a type parameter whose actual type argument is non-null),
+                     // otherwise the check is skipped for all type parameters.
+                     // Since #310 reported that the calculation cost is high,
+-                    // isNullable/isGenericTypeVar is determined last.
++                    // isNullableParam/isGenericTypeVar is determined last.
+                     val requireNullCheck = if (useUpperBoundsForTypeParameterNullability) {
+-                        !paramType.isNullable(true)
++                        !paramType.isNullableParam(callSiteTypeArguments)
+                     } else {
+                         !paramType.isMarkedNullable && !paramType.isGenericTypeVar()
+                     }
+@@ -145,7 +173,8 @@ internal class KotlinInstantiators(
+                     nullToEmptyCollection,
+                     nullToEmptyMap,
+                     nullIsSameAsDefault,
+-                    useUpperBoundsForTypeParameterNullability
++                    useUpperBoundsForTypeParameterNullability,
++                    beanDescriptorRef.type,
+                 )
+             } else {
+                 // TODO: return defaultInstantiator and let default method parameters and nullability go unused?  or die with exception:
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/CallSiteTypeArgumentNullabilityTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/CallSiteTypeArgumentNullabilityTest.kt
+new file mode 100644
+index 00000000..0295180f
+--- /dev/null
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/CallSiteTypeArgumentNullabilityTest.kt
+@@ -0,0 +1,127 @@
++package tools.jackson.module.kotlin.test.useUpperBoundsForTypeParameterNullability
++
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.assertThrows
++import tools.jackson.module.kotlin.KotlinFeature
++import tools.jackson.module.kotlin.KotlinInvalidNullException
++import tools.jackson.module.kotlin.defaultMapper
++import tools.jackson.module.kotlin.jacksonTypeRef
++import tools.jackson.module.kotlin.readValue
++import tools.jackson.module.kotlin.readValueTyped
++import tools.jackson.module.kotlin.readValues
++import tools.jackson.module.kotlin.treeToValue
++import kotlin.test.assertEquals
++import kotlin.test.assertNull
++
++/**
++ * Tests for null checks on creator arguments taking into account the type arguments specified
++ * at the call site, which are captured by the extensions with a reified type parameter
++ * when [KotlinFeature.UseUpperBoundsForTypeParameterNullability] is enabled.
++ *
++ * The call-site type arguments are applied only to the root value
++ * (and values of exactly the same type as the root value),
++ * because the information propagated from the call site can be associated only with it.
++ */
++class CallSiteTypeArgumentNullabilityTest {
++    data class NullableDto<T>(val value: T)
++
++    @Test
++    fun rootTypeArgumentIsConsidered() {
++        // If the type argument is non-null, both missing and null input fail
++        // even though the upper bounds of the type parameter are nullable.
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NullableDto<String>>("""{}""") }
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NullableDto<String>>("""{"value":null}""") }
++
++        // If the type argument is nullable, missing and null input are deserialized as null.
++        assertNull(boundsAwareMapper.readValue<NullableDto<String?>>("""{}""").value)
++        assertNull(boundsAwareMapper.readValue<NullableDto<String?>>("""{"value":null}""").value)
++    }
++
++    // A primitive type argument appears as a boxed type in the JavaType, but is matched properly.
++    @Test
++    fun primitiveTypeArgument() {
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NullableDto<Int>>("""{"value":null}""") }
++        assertNull(boundsAwareMapper.readValue<NullableDto<Int?>>("""{"value":null}""").value)
++    }
++
++    @Test
++    fun genericTypeArgument() {
++        // The root value is checked with T := NullableDto<String>, which is non-null.
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.readValue<NullableDto<NullableDto<String>>>("""{"value":null}""")
++        }
++
++        // On the other hand, the type of the value nested in the root value differs from the root type,
++        // so it is not covered and the nullability is resolved from the upper bounds.
++        assertNull(
++            boundsAwareMapper.readValue<NullableDto<NullableDto<String>>>("""{"value":{"value":null}}""").value.value
++        )
++    }
++
++    // The type argument cannot be determined from a star projection, so the upper bounds are used.
++    @Test
++    fun starProjection() {
++        assertNull(boundsAwareMapper.readValue<NullableDto<*>>("""{"value":null}""").value)
++    }
++
++    // The call-site type arguments are captured only by the extensions with a reified type parameter.
++    @Test
++    fun typeReferenceEntryDoesNotCaptureTypeArguments() {
++        assertNull(boundsAwareMapper.readValue("""{"value":null}""", jacksonTypeRef<NullableDto<String>>()).value)
++    }
++
++    data class Wrapper(val dto: NullableDto<String>)
++
++    // The call-site type arguments cannot be applied to a value nested in the root value,
++    // so null leaks into the non-null type argument as before.
++    @Test
++    fun nestedValueIsNotCovered() {
++        assertNull(boundsAwareMapper.readValue<Wrapper>("""{"dto":{"value":null}}""").dto.value)
++    }
++
++    data class Node<T>(val value: T, val next: Node<T>?)
++
++    // A nested value is covered only when its type is exactly the same as the root type,
++    // because the same (cached) deserializer as the root value is used for it.
++    @Test
++    fun nestedValueOfSameTypeAsRoot() {
++        assertEquals(
++            Node("a", Node("b", null)),
++            boundsAwareMapper.readValue<Node<String>>("""{"value":"a","next":{"value":"b","next":null}}""")
++        )
++
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.readValue<Node<String>>("""{"value":"a","next":{"value":null,"next":null}}""")
++        }
++    }
++
++    // The type arguments are captured by the other entry points as well.
++    @Test
++    fun otherEntryPoints() {
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.treeToValue<NullableDto<String>>(boundsAwareMapper.readTree("""{"value":null}"""))
++        }
++
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.readValues<NullableDto<String>>(boundsAwareMapper.createParser("""{"value":null}"""))
++                .nextValue()
++        }
++
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.reader()
++                .readValueTyped<NullableDto<String>>(boundsAwareMapper.createParser("""{"value":null}"""))
++        }
++    }
++
++    // Without UseUpperBoundsForTypeParameterNullability, the call-site type arguments are not used.
++    @Test
++    fun notAppliedByDefault() {
++        // Null input for a non-null type argument is not detected at all because the null check
++        // by the module is skipped for all type parameters and the compiler-generated null check
++        // does not exist for a type parameter whose upper bounds are nullable.
++        assertNull(defaultMapper.readValue<NullableDto<String>>("""{"value":null}""").value)
++
++        // Missing input fails even if the type argument is nullable.
++        assertThrows<KotlinInvalidNullException> { defaultMapper.readValue<NullableDto<String?>>("""{}""") }
++    }
++}
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ConstructorParameterNullCheckTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ConstructorParameterNullCheckTest.kt
+index 26158d10..6c6685ee 100644
+--- a/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ConstructorParameterNullCheckTest.kt
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ConstructorParameterNullCheckTest.kt
+@@ -6,6 +6,7 @@ import tools.jackson.databind.exc.ValueInstantiationException
+ import tools.jackson.module.kotlin.KotlinFeature
+ import tools.jackson.module.kotlin.KotlinInvalidNullException
+ import tools.jackson.module.kotlin.defaultMapper
++import tools.jackson.module.kotlin.jacksonTypeRef
+ import tools.jackson.module.kotlin.readValue
+ import java.io.Serializable
+ import kotlin.test.assertNull
+@@ -13,6 +14,12 @@ import kotlin.test.assertNull
+ /**
+  * Tests for required checks and null checks on constructor arguments typed as a type parameter
+  * by [KotlinFeature.UseUpperBoundsForTypeParameterNullability].
++ *
++ * Note: cases where the nullability is expected to be resolved from the upper bounds are read
++ * through a [tools.jackson.core.type.TypeReference] so that the call-site type arguments
++ * are not captured
++ * (when they are captured by the extensions with a reified type parameter,
++ * the null check is determined by them; see [CallSiteTypeArgumentNullabilityTest]).
+  */
+ class ConstructorParameterNullCheckTest {
+     data class NullableDto<T>(val value: T)
+@@ -20,8 +27,8 @@ class ConstructorParameterNullCheckTest {
+ 
+     @Test
+     fun simpleTypeParameter() {
+-        assertNull(boundsAwareMapper.readValue<NullableDto<String>>("""{}""").value)
+-        assertNull(boundsAwareMapper.readValue<NullableDto<String>>("""{"value":null}""").value)
++        assertNull(boundsAwareMapper.readValue("""{}""", jacksonTypeRef<NullableDto<String>>()).value)
++        assertNull(boundsAwareMapper.readValue("""{"value":null}""", jacksonTypeRef<NullableDto<String>>()).value)
+ 
+         assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullDto<String>>("""{}""") }
+         assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullDto<String>>("""{"value":null}""") }
+@@ -46,11 +53,23 @@ class ConstructorParameterNullCheckTest {
+ 
+     @Test
+     fun typeParameterReferencingTypeParameter() {
+-        assertNull(boundsAwareMapper.readValue<NullableExtendsNullableDto<String, String>>("""{}""").value)
+-        assertNull(boundsAwareMapper.readValue<NullableExtendsNullableDto<String, String>>("""{"value":null}""").value)
+-
+-        assertNull(boundsAwareMapper.readValue<NullableExtendsNonNullDto<String, String>>("""{}""").value)
+-        assertNull(boundsAwareMapper.readValue<NullableExtendsNonNullDto<String, String>>("""{"value":null}""").value)
++        assertNull(
++            boundsAwareMapper.readValue("""{}""", jacksonTypeRef<NullableExtendsNullableDto<String, String>>()).value
++        )
++        assertNull(
++            boundsAwareMapper
++                .readValue("""{"value":null}""", jacksonTypeRef<NullableExtendsNullableDto<String, String>>())
++                .value
++        )
++
++        assertNull(
++            boundsAwareMapper.readValue("""{}""", jacksonTypeRef<NullableExtendsNonNullDto<String, String>>()).value
++        )
++        assertNull(
++            boundsAwareMapper
++                .readValue("""{"value":null}""", jacksonTypeRef<NullableExtendsNonNullDto<String, String>>())
++                .value
++        )
+ 
+         assertThrows<KotlinInvalidNullException> {
+             boundsAwareMapper.readValue<NonNullExtendsNonNullDto<String, String>>("""{}""")
+@@ -67,8 +86,8 @@ class ConstructorParameterNullCheckTest {
+     // the type parameter is nullable only if all of them are nullable.
+     @Test
+     fun multipleUpperBounds() {
+-        assertNull(boundsAwareMapper.readValue<NullableWhereDto<String>>("""{}""").value)
+-        assertNull(boundsAwareMapper.readValue<NullableWhereDto<String>>("""{"value":null}""").value)
++        assertNull(boundsAwareMapper.readValue("""{}""", jacksonTypeRef<NullableWhereDto<String>>()).value)
++        assertNull(boundsAwareMapper.readValue("""{"value":null}""", jacksonTypeRef<NullableWhereDto<String>>()).value)
+ 
+         assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullWhereDto<String>>("""{}""") }
+         assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullWhereDto<String>>("""{"value":null}""") }
+@@ -80,8 +99,10 @@ class ConstructorParameterNullCheckTest {
+ 
+     @Test
+     fun javaClassUpperBounds() {
+-        assertNull(boundsAwareMapper.readValue<NullableJavaBoundDto<String>>("""{}""").value)
+-        assertNull(boundsAwareMapper.readValue<NullableJavaBoundDto<String>>("""{"value":null}""").value)
++        assertNull(boundsAwareMapper.readValue("""{}""", jacksonTypeRef<NullableJavaBoundDto<String>>()).value)
++        assertNull(
++            boundsAwareMapper.readValue("""{"value":null}""", jacksonTypeRef<NullableJavaBoundDto<String>>()).value
++        )
+ 
+         assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullJavaBoundDto<String>>("""{}""") }
+         assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullJavaBoundDto<String>>("""{"value":null}""") }

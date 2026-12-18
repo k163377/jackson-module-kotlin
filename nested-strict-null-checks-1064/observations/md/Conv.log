@@ -1,0 +1,8 @@
+conv=StackOverflowError
+conv-ok=StackOverflowError
+default=InvalidNullException
+any-leaf={key=[null]}
+any-outer={key=null}
+typeid=InvalidNullException
+md-copy=([[1]], [FAIL])
+off-conv=StackOverflowError

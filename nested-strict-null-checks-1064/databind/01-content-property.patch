@@ -1,0 +1,268 @@
+diff --git a/src/main/java/tools/jackson/databind/deser/jdk/CollectionDeserializer.java b/src/main/java/tools/jackson/databind/deser/jdk/CollectionDeserializer.java
+index 4a22ab78d..16bdfe597 100644
+--- a/src/main/java/tools/jackson/databind/deser/jdk/CollectionDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/jdk/CollectionDeserializer.java
+@@ -229,7 +229,7 @@ public class CollectionDeserializer
+         // and finally, type deserializer needs context as well
+         TypeDeserializer valueTypeDeser = _valueTypeDeserializer;
+         if (valueTypeDeser != null) {
+-            valueTypeDeser = valueTypeDeser.forProperty(property);
++            valueTypeDeser = valueTypeDeser.forProperty(contentProp);
+         }
+         NullValueProvider nuller = findContentNullProvider(ctxt, property, valueDeser);
+         if ((!Objects.equals(unwrapSingle, _unwrapSingle))
+diff --git a/src/main/java/tools/jackson/databind/deser/jdk/EnumMapDeserializer.java b/src/main/java/tools/jackson/databind/deser/jdk/EnumMapDeserializer.java
+index 0452fd18a..a3b200b5e 100644
+--- a/src/main/java/tools/jackson/databind/deser/jdk/EnumMapDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/jdk/EnumMapDeserializer.java
+@@ -284,7 +284,7 @@ public class EnumMapDeserializer
+         }
+         TypeDeserializer vtd = _valueTypeDeserializer;
+         if (vtd != null) {
+-            vtd = vtd.forProperty(property);
++            vtd = vtd.forProperty(contentProp);
+         }
+         // [databind#6252]: property-level ignorals/inclusions, same as with `MapDeserializer`
+         Set<String> ignored = _ignorableProperties;
+diff --git a/src/main/java/tools/jackson/databind/deser/jdk/MapDeserializer.java b/src/main/java/tools/jackson/databind/deser/jdk/MapDeserializer.java
+index 2ad6a93ce..62cf191db 100644
+--- a/src/main/java/tools/jackson/databind/deser/jdk/MapDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/jdk/MapDeserializer.java
+@@ -355,7 +355,7 @@ public class MapDeserializer
+         }
+         TypeDeserializer vtd = _valueTypeDeserializer;
+         if (vtd != null) {
+-            vtd = vtd.forProperty(property);
++            vtd = vtd.forProperty(contentProp);
+         }
+         Set<String> ignored = _ignorableProperties;
+         Set<String> included = _includableProperties;
+diff --git a/src/main/java/tools/jackson/databind/deser/jdk/MapEntryDeserializer.java b/src/main/java/tools/jackson/databind/deser/jdk/MapEntryDeserializer.java
+index bdd39e69e..73af289c5 100644
+--- a/src/main/java/tools/jackson/databind/deser/jdk/MapEntryDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/jdk/MapEntryDeserializer.java
+@@ -233,7 +233,7 @@ public class MapEntryDeserializer
+         }
+         TypeDeserializer vtd = _valueTypeDeserializer;
+         if (vtd != null) {
+-            vtd = vtd.forProperty(property);
++            vtd = vtd.forProperty(contentProp);
+         }
+         final NullValueProvider nuller = (findContentNullStyle(ctxt, property) == Nulls.FAIL)
+                 ? _failingValueNullProvider(property, contentType)
+@@ -544,7 +544,7 @@ public class MapEntryDeserializer
+             }
+             TypeDeserializer ktd = _keyTypeDeserializer;
+             if (ktd != null) {
+-                ktd = ktd.forProperty(property);
++                ktd = ktd.forProperty(keyProp);
+             }
+ 
+             ValueDeserializer<?> vd = _valueDeserializer;
+@@ -559,7 +559,7 @@ public class MapEntryDeserializer
+             }
+             TypeDeserializer vtd = _valueTypeDeserializer;
+             if (vtd != null) {
+-                vtd = vtd.forProperty(property);
++                vtd = vtd.forProperty(valueProp);
+             }
+             final NullValueProvider nuller = (findContentNullStyle(ctxt, property) == Nulls.FAIL)
+                     ? _failingValueNullProvider(property, valueType)
+diff --git a/src/main/java/tools/jackson/databind/deser/jdk/ObjectArrayDeserializer.java b/src/main/java/tools/jackson/databind/deser/jdk/ObjectArrayDeserializer.java
+index 02ee97908..6400c61d6 100644
+--- a/src/main/java/tools/jackson/databind/deser/jdk/ObjectArrayDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/jdk/ObjectArrayDeserializer.java
+@@ -156,7 +156,7 @@ public class ObjectArrayDeserializer
+         }
+         TypeDeserializer elemTypeDeser = _elementTypeDeserializer;
+         if (elemTypeDeser != null) {
+-            elemTypeDeser = elemTypeDeser.forProperty(property);
++            elemTypeDeser = elemTypeDeser.forProperty(contentProp);
+         }
+         NullValueProvider nuller = findContentNullProvider(ctxt, property, valueDeser);
+         return withResolved(elemTypeDeser, valueDeser, nuller, unwrapSingle);
+diff --git a/src/main/java/tools/jackson/databind/deser/std/StdDeserializer.java b/src/main/java/tools/jackson/databind/deser/std/StdDeserializer.java
+index d01ed6276..ac76c56b2 100644
+--- a/src/main/java/tools/jackson/databind/deser/std/StdDeserializer.java
++++ b/src/main/java/tools/jackson/databind/deser/std/StdDeserializer.java
+@@ -2189,6 +2189,8 @@ inputDesc, _coercedTypeDesc(targetType));
+      * If content is itself a container, returned property also reports
+      * {@code contentType} as its type, so that nested container sees
+      * its own type (and not that of the outer container).
++     * For other content reported type is that of given property, regardless
++     * of "content nulls" settings.
+      *
+      * @since 3.4
+      */
+@@ -2209,10 +2211,14 @@ inputDesc, _coercedTypeDesc(targetType));
+             nulls = config.getDefaultNullHandling().nonDefaultContentNulls();
+         }
+         final PropertyMetadata md = prop.getMetadata();
+-        if ((nulls == md.getContentNulls()) && !contentType.isContainerType()) {
++        final boolean container = contentType.isContainerType();
++        if ((nulls == md.getContentNulls()) && !container) {
+             return prop;
+         }
+-        return new ContentProperty(prop, contentType, md.withNulls(md.getValueNulls(), nulls));
++        // Type only changes for nested containers: what other content gets to see
++        // must not depend on null handling settings
++        return new ContentProperty(prop, container ? contentType : prop.getType(),
++                md.withNulls(md.getValueNulls(), nulls));
+     }
+ 
+     /**
+diff --git a/src/test/java/tools/jackson/databind/deser/filter/NestedContentNullsViewTest.java b/src/test/java/tools/jackson/databind/deser/filter/NestedContentNullsViewTest.java
+new file mode 100644
+index 000000000..9074b0bb6
+--- /dev/null
++++ b/src/test/java/tools/jackson/databind/deser/filter/NestedContentNullsViewTest.java
+@@ -0,0 +1,149 @@
++package tools.jackson.databind.deser.filter;
++
++import java.util.*;
++
++import org.junit.jupiter.api.Test;
++
++import com.fasterxml.jackson.annotation.JsonSetter;
++import com.fasterxml.jackson.annotation.JsonSubTypes;
++import com.fasterxml.jackson.annotation.JsonTypeInfo;
++import com.fasterxml.jackson.annotation.Nulls;
++
++import tools.jackson.core.JsonParser;
++import tools.jackson.databind.*;
++import tools.jackson.databind.deser.std.StdDeserializer;
++import tools.jackson.databind.exc.InvalidNullException;
++import tools.jackson.databind.module.SimpleModule;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import static tools.jackson.databind.testutil.DatabindTestUtil.*;
++
++// Follow-up for [databind#5742]: what content (element, value) deserializers get
++// to see via property passed by container deserializers
++public class NestedContentNullsViewTest
++{
++    static class Leaf {
++        final JavaType propertyType;
++
++        Leaf(JavaType propertyType) {
++            this.propertyType = propertyType;
++        }
++    }
++
++    // Contextual deserializer that exposes type of the property it was contextualized with
++    static class LeafDeserializer extends StdDeserializer<Leaf>
++    {
++        private final JavaType _propertyType;
++
++        public LeafDeserializer() { this(null); }
++
++        LeafDeserializer(JavaType propertyType) {
++            super(Leaf.class);
++            _propertyType = propertyType;
++        }
++
++        @Override
++        public ValueDeserializer<?> createContextual(DeserializationContext ctxt,
++                BeanProperty property) {
++            return new LeafDeserializer((property == null) ? null : property.getType());
++        }
++
++        @Override
++        public Leaf deserialize(JsonParser p, DeserializationContext ctxt) {
++            p.skipChildren();
++            return new Leaf(_propertyType);
++        }
++    }
++
++    static class LeafListDefault {
++        public List<Leaf> values;
++    }
++
++    static class LeafListFail {
++        @JsonSetter(contentNulls = Nulls.FAIL)
++        public List<Leaf> values;
++    }
++
++    static class NestedLeafListDefault {
++        public List<List<Leaf>> values;
++    }
++
++    static class NestedLeafListFail {
++        @JsonSetter(contentNulls = Nulls.FAIL)
++        public List<List<Leaf>> values;
++    }
++
++    static class TypedNestedListFail {
++        @JsonSetter(contentNulls = Nulls.FAIL)
++        @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, include = JsonTypeInfo.As.WRAPPER_ARRAY)
++        @JsonSubTypes(@JsonSubTypes.Type(value = ArrayList.class, name = "list"))
++        public List<List<Integer>> values;
++    }
++
++    private final ObjectMapper MAPPER = jsonMapperBuilder()
++            .addModule(new SimpleModule().addDeserializer(Leaf.class, new LeafDeserializer()))
++            .build();
++
++    /*
++    /**********************************************************
++    /* Type of property seen by content deserializer must not
++    /* depend on "content nulls" settings
++    /**********************************************************
++     */
++
++    @Test
++    public void leafPropertyTypeNotAffectedByContentNulls() throws Exception
++    {
++        final String json = """
++                {"values":[1]}
++                """;
++        JavaType byDefault = MAPPER.readValue(json, LeafListDefault.class)
++                .values.get(0).propertyType;
++        JavaType withFail = MAPPER.readValue(json, LeafListFail.class)
++                .values.get(0).propertyType;
++
++        assertEquals(List.class, byDefault.getRawClass());
++        assertEquals(byDefault, withFail);
++    }
++
++    @Test
++    public void nestedLeafPropertyTypeNotAffectedByContentNulls() throws Exception
++    {
++        final String json = """
++                {"values":[[1]]}
++                """;
++        JavaType byDefault = MAPPER.readValue(json, NestedLeafListDefault.class)
++                .values.get(0).get(0).propertyType;
++        JavaType withFail = MAPPER.readValue(json, NestedLeafListFail.class)
++                .values.get(0).get(0).propertyType;
++
++        // leaf of nested container sees type of the container it is element of
++        assertEquals(List.class, byDefault.getRawClass());
++        assertEquals(Leaf.class, byDefault.getContentType().getRawClass());
++        assertEquals(byDefault, withFail);
++    }
++
++    /*
++    /**********************************************************
++    /* Polymorphic content must not see "content nulls" of
++    /* the property either
++    /**********************************************************
++     */
++
++    @Test
++    public void typedNestedContentDoesNotGetContentNullsOfProperty() throws Exception
++    {
++        // outer content is null: fail
++        assertThrows(InvalidNullException.class, () -> MAPPER.readValue("""
++                {"values":[null]}
++                """, TypedNestedListFail.class));
++
++        // but inner content is not content of the property
++        TypedNestedListFail result = MAPPER.readValue("""
++                {"values":[["list",[null]]]}
++                """, TypedNestedListFail.class);
++        assertEquals(1, result.values.size());
++        assertEquals(Collections.singletonList(null), result.values.get(0));
++    }
++}

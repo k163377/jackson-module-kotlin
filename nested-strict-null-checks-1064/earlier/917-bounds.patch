@@ -1,0 +1,912 @@
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/InternalCommons.kt b/src/main/kotlin/tools/jackson/module/kotlin/InternalCommons.kt
+index fdb50b06..2c04c1af 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/InternalCommons.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/InternalCommons.kt
+@@ -11,6 +11,9 @@ import java.lang.reflect.Method
+ import java.util.*
+ import kotlin.reflect.KClass
+ import kotlin.reflect.KType
++import kotlin.reflect.KTypeParameter
++import kotlin.reflect.full.createType
++import kotlin.reflect.full.isSubtypeOf
+ import kotlin.reflect.full.memberProperties
+ import kotlin.reflect.jvm.javaField
+ import kotlin.reflect.jvm.jvmErasure
+@@ -48,7 +51,27 @@ internal fun AnnotatedElement.hasCreatorAnnotation(): Boolean = getAnnotation(Js
+     ?.let { it.mode != JsonCreator.Mode.DISABLED }
+     ?: false
+ 
++private val NON_NULL_ANY_TYPE: KType by lazy { Any::class.createType() }
++
++// Determines the nullability of the type.
++// If considerTypeParameterUpperBounds is true and the classifier is a type parameter,
++// the upper bounds are also taken into account
++// (a type parameter is treated as nullable only if it is marked nullable or all of its upper bounds permit null).
++// The isSubtypeOf is used to handle complex cases
++// such as multiple upper bounds or references to other type parameters (e.g. T & Any).
++// Note that the type argument actually specified at the use site cannot be taken into account.
++internal fun KType.isNullable(considerTypeParameterUpperBounds: Boolean): Boolean = when {
++    isMarkedNullable -> true
++    considerTypeParameterUpperBounds && classifier is KTypeParameter -> !isSubtypeOf(NON_NULL_ANY_TYPE)
++    else -> false
++}
++
+ // Determine if the unbox result of value class is nullable
++// Note: This determination is for handling nulls according to the bytecode generation pattern
++// of the value class, such as providing a null serializer to serialize the wrapped null properly.
++// Since the pattern is fixed at compile time, isNullable must not be used
++// so that the result does not change depending on options
++// such as UseUpperBoundsForTypeParameterNullability.
+ internal fun KClass<*>.wrapsNullable(): Boolean =
+     this.memberProperties.first { it.javaField != null }.returnType.isMarkedNullable
+ 
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
+index 685d577f..08121893 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinFeature.kt
+@@ -78,7 +78,45 @@ enum class KotlinFeature(internal val enabledByDefault: Boolean) {
+     /**
+      * This feature represents whether to handle [kotlin.time.Instant] using [java.time.Instant] as conversion bridge.
+      */
+-    UseJavaInstantConversion(enabledByDefault = false);
++    UseJavaInstantConversion(enabledByDefault = false),
++
++    /**
++     * This feature represents whether to resolve the nullability of a type parameter from its upper bounds.
++     *
++     * By default, nullability is determined only by whether the type itself is marked as nullable (e.g. `T?`).
++     * Therefore, in the following example, `data` is treated as `required`,
++     * and deserializing an input with `data` missing into `Dto<String?>` unexpectedly fails
++     * with [InvalidNullException] (see [jackson-module-kotlin#917]).
++     *
++     * ```
++     * data class Dto<T>(val data: T)
++     * ```
++     *
++     * When this feature is enabled, a type parameter is treated as nullable
++     * only if all of its upper bounds permit `null`
++     * (in the above example, `T` is nullable because its upper bound is `Any?`),
++     * and the following determinations are changed.
++     *
++     * - The `required` determination
++     *   (in the above example, missing input is deserialized as `null`).
++     * - The null check on creator arguments
++     *   (e.g. if `T : Any`, null input for `data` fails with [InvalidNullException]).
++     * - The null check on contents by [StrictNullChecks]
++     *   (e.g. null contents are allowed for `List<T>`).
++     *
++     * Note that the type argument specified at the call site cannot be obtained by reflection,
++     * so the nullability is always resolved from the upper bounds at the declaration site.
++     * This may cause behavior unexpected in terms of the Kotlin type system, as in the following examples.
++     *
++     * - Null and missing input for `data` are deserialized as `null` without error
++     *   even if it is deserialized as `Dto<String>`, which may break null safety at the call site.
++     * - Null contents for a property such as `List<T>` are allowed
++     *   even if it is deserialized with a non-null type argument such as `List<Int>`,
++     *   while they are always rejected by [StrictNullChecks] by default.
++     *
++     * This feature changes serialization and deserialization behaviors, so please enable it with care.
++     */
++    UseUpperBoundsForTypeParameterNullability(enabledByDefault = false);
+ 
+     internal val bitSet: BitSet = (1 shl ordinal).toBitSet()
+ 
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+index 02968bea..5a72352c 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+@@ -29,6 +29,9 @@ fun Class<*>.isKotlinClass(): Boolean = this.isAnnotationPresent(Metadata::class
+  *  This allows use Kotlin Duration type with [tools.jackson.datatype.jsr310.JavaTimeModule].
+  * @property useJavaInstantConversion Default: false.  Whether to use [java.time.Instant] as a bridge for [kotlin.time.Instant].
+  *  This allows use Kotlin Instant type with [tools.jackson.datatype.jsr310.JavaTimeModule].
++ * @property useUpperBoundsForTypeParameterNullability Default: false.  Whether to use the upper bounds of a type
++ *  parameter when determining nullability.
++ *  See [KotlinFeature.UseUpperBoundsForTypeParameterNullability] for details.
+  */
+ class KotlinModule private constructor(
+     val reflectionCacheSize: Int = Builder.DEFAULT_CACHE_SIZE,
+@@ -40,10 +43,11 @@ class KotlinModule private constructor(
+     val kotlinPropertyNameAsImplicitName: Boolean = KotlinPropertyNameAsImplicitName.enabledByDefault,
+     val useJavaDurationConversion: Boolean = UseJavaDurationConversion.enabledByDefault,
+     val useJavaInstantConversion: Boolean = UseJavaInstantConversion.enabledByDefault,
++    val useUpperBoundsForTypeParameterNullability: Boolean = UseUpperBoundsForTypeParameterNullability.enabledByDefault,
+ ) : SimpleModule(KotlinModule::class.java.name, PackageVersion.VERSION) {
+     companion object {
+         // Increment when option is added
+-        private const val serialVersionUID = 3L
++        private const val serialVersionUID = 4L
+     }
+ 
+     @Deprecated(
+@@ -62,6 +66,7 @@ class KotlinModule private constructor(
+         builder.isEnabled(KotlinPropertyNameAsImplicitName),
+         builder.isEnabled(UseJavaDurationConversion),
+         builder.isEnabled(UseJavaInstantConversion),
++        builder.isEnabled(UseUpperBoundsForTypeParameterNullability),
+     )
+ 
+     override fun setupModule(context: SetupContext) {
+@@ -73,7 +78,15 @@ class KotlinModule private constructor(
+ 
+         val cache = ReflectionCache(reflectionCacheSize)
+ 
+-        context.addValueInstantiators(KotlinInstantiators(cache, nullToEmptyCollection, nullToEmptyMap, nullIsSameAsDefault))
++        context.addValueInstantiators(
++            KotlinInstantiators(
++                cache,
++                nullToEmptyCollection,
++                nullToEmptyMap,
++                nullIsSameAsDefault,
++                useUpperBoundsForTypeParameterNullability
++            )
++        )
+ 
+         if (singletonSupport) {
+             // [module-kotlin#225]: keep Kotlin singletons as singletons
+@@ -89,7 +102,8 @@ class KotlinModule private constructor(
+                 nullToEmptyMap = nullToEmptyMap,
+                 nullIsSameAsDefault = nullIsSameAsDefault,
+                 strictNullChecks = strictNullChecks,
+-                kotlinPropertyNameAsImplicitName = kotlinPropertyNameAsImplicitName
++                kotlinPropertyNameAsImplicitName = kotlinPropertyNameAsImplicitName,
++                useUpperBoundsForTypeParameterNullability = useUpperBoundsForTypeParameterNullability
+             )
+         )
+ 
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+index 2196565d..e5d4117f 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+@@ -45,9 +45,10 @@ internal class KotlinNamesAnnotationIntrospector(
+     private val nullToEmptyMap: Boolean,
+     private val nullIsSameAsDefault: Boolean,
+     private val strictNullChecks: Boolean,
+-    private val kotlinPropertyNameAsImplicitName: Boolean
++    private val kotlinPropertyNameAsImplicitName: Boolean,
++    private val useUpperBoundsForTypeParameterNullability: Boolean
+ ) : NopAnnotationIntrospector() {
+-    private fun KType.isRequired(): Boolean = !isMarkedNullable
++    private fun KType.isRequired(): Boolean = !isNullable(useUpperBoundsForTypeParameterNullability)
+ 
+     // Since Kotlin's property has the same Type for each field, getter, and setter,
+     // nullability can be determined from the returnType of KProperty.
+@@ -60,7 +61,7 @@ internal class KotlinNamesAnnotationIntrospector(
+             else -> false
+         }
+ 
+-        return !paramType.isMarkedNullable && !isOptional && !isVararg &&
++        return !paramType.isNullable(useUpperBoundsForTypeParameterNullability) && !isOptional && !isVararg &&
+                 !(isPrimitive && !context.isEnabled(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES))
+     }
+ 
+@@ -182,7 +183,7 @@ internal class KotlinNamesAnnotationIntrospector(
+     override fun findSetterInfo(config: MapperConfig<*>, ann: Annotated): JsonSetter.Value = ann.takeIf { strictNullChecks }
+         ?.let { _ ->
+             findKotlinParameter(ann)?.let { param ->
+-                if (param.requireStrictNullCheck(ann.type)) {
++                if (param.requireStrictNullCheck(ann.type, useUpperBoundsForTypeParameterNullability)) {
+                     JsonSetter.Value.forContentNulls(Nulls.FAIL)
+                 } else {
+                     null
+@@ -224,7 +225,7 @@ internal class KotlinNamesAnnotationIntrospector(
+     }
+ }
+ 
+-private fun KParameter.markedNonNullAt(index: Int): Boolean {
++private fun KParameter.markedNonNullAt(index: Int, considerTypeParameterUpperBounds: Boolean): Boolean {
+     val projection = type.arguments.getOrNull(index) ?: return false
+ 
+     // Contents in a use-site `in` projected position are not checked
+@@ -233,13 +234,13 @@ private fun KParameter.markedNonNullAt(index: Int): Boolean {
+     return if (projection.variance == KVariance.IN) {
+         false
+     } else {
+-        projection.type?.isMarkedNullable == false
++        projection.type?.isNullable(considerTypeParameterUpperBounds) == false
+     }
+ }
+ 
+-private fun KParameter.requireStrictNullCheck(type: JavaType): Boolean =
+-    ((type.isArrayType || type.isCollectionLikeType) && this.markedNonNullAt(0)) ||
+-            (type.isMapLikeType && this.markedNonNullAt(1))
++private fun KParameter.requireStrictNullCheck(type: JavaType, considerTypeParameterUpperBounds: Boolean): Boolean =
++    ((type.isArrayType || type.isCollectionLikeType) && this.markedNonNullAt(0, considerTypeParameterUpperBounds)) ||
++            (type.isMapLikeType && this.markedNonNullAt(1, considerTypeParameterUpperBounds))
+ 
+ 
+ // If it is not a Kotlin class or an Enum, Creator is not used
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+index 3c15fe3e..e081a5ce 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinValueInstantiator.kt
+@@ -22,7 +22,8 @@ internal class KotlinValueInstantiator(
+     private val cache: ReflectionCache,
+     private val nullToEmptyCollection: Boolean,
+     private val nullToEmptyMap: Boolean,
+-    private val nullIsSameAsDefault: Boolean
++    private val nullIsSameAsDefault: Boolean,
++    private val useUpperBoundsForTypeParameterNullability: Boolean
+ ) : StdValueInstantiator(src) {
+     private fun JavaType.requireEmptyValue() =
+         (nullToEmptyCollection && this.isCollectionLikeType) || (nullToEmptyMap && this.isMapLikeType)
+@@ -73,7 +74,7 @@ internal class KotlinValueInstantiator(
+                 when {
+                     paramDef.isOptional || paramDef.isVararg -> return@forEachIndexed
+                     // do not try to create any object if it is nullable and the value is missing
+-                    paramType.isMarkedNullable -> null
++                    paramType.isNullable(useUpperBoundsForTypeParameterNullability) -> null
+                     // Primitive types always try to get from a buffer, considering several settings
+                     jsonProp.type.isPrimitive -> buffer.getParameter(ctxt, jsonProp)
+                     // to get suitable "missing" value provided by nullValueProvider
+@@ -90,8 +91,18 @@ internal class KotlinValueInstantiator(
+                     val pname = jsonProp.name
+                     val isMissingAndRequired = isMissing && jsonProp.isRequired
+ 
+-                    // Since #310 reported that the calculation cost is high, isGenericTypeVar is determined last.
+-                    if (isMissingAndRequired || (!paramType.isMarkedNullable && !paramType.isGenericTypeVar())) {
++                    // If the upper bounds are considered, the null check is also performed
++                    // for a type parameter whose upper bounds are non-null,
++                    // otherwise the check is skipped for all type parameters.
++                    // Since #310 reported that the calculation cost is high,
++                    // isNullable/isGenericTypeVar is determined last.
++                    val requireNullCheck = if (useUpperBoundsForTypeParameterNullability) {
++                        !paramType.isNullable(true)
++                    } else {
++                        !paramType.isMarkedNullable && !paramType.isGenericTypeVar()
++                    }
++
++                    if (isMissingAndRequired || requireNullCheck) {
+                         throw KotlinInvalidNullException(
+                             paramDef.name,
+                             this.valueClass,
+@@ -119,6 +130,7 @@ internal class KotlinInstantiators(
+     private val nullToEmptyCollection: Boolean,
+     private val nullToEmptyMap: Boolean,
+     private val nullIsSameAsDefault: Boolean,
++    private val useUpperBoundsForTypeParameterNullability: Boolean,
+ ) : ValueInstantiators.Base() {
+     override fun modifyValueInstantiator(
+         deserConfig: DeserializationConfig,
+@@ -132,7 +144,8 @@ internal class KotlinInstantiators(
+                     cache,
+                     nullToEmptyCollection,
+                     nullToEmptyMap,
+-                    nullIsSameAsDefault
++                    nullIsSameAsDefault,
++                    useUpperBoundsForTypeParameterNullability
+                 )
+             } else {
+                 // TODO: return defaultInstantiator and let default method parameters and nullability go unused?  or die with exception:
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/DslTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/DslTest.kt
+index df116cd2..4fd2307a 100644
+--- a/src/test/kotlin/tools/jackson/module/kotlin/DslTest.kt
++++ b/src/test/kotlin/tools/jackson/module/kotlin/DslTest.kt
+@@ -9,6 +9,7 @@ import tools.jackson.module.kotlin.KotlinFeature.NullToEmptyCollection
+ import tools.jackson.module.kotlin.KotlinFeature.NullToEmptyMap
+ import tools.jackson.module.kotlin.KotlinFeature.SingletonSupport
+ import tools.jackson.module.kotlin.KotlinFeature.UseJavaInstantConversion
++import tools.jackson.module.kotlin.KotlinFeature.UseUpperBoundsForTypeParameterNullability
+ import kotlin.test.assertEquals
+ import kotlin.test.assertFalse
+ import kotlin.test.assertTrue
+@@ -37,6 +38,7 @@ class DslTest {
+             enable(SingletonSupport)
+             enable(KotlinFeature.StrictNullChecks)
+             enable(UseJavaInstantConversion)
++            enable(UseUpperBoundsForTypeParameterNullability)
+         }
+ 
+         assertNotNull(module)
+@@ -47,6 +49,7 @@ class DslTest {
+         assertTrue(module.singletonSupport)
+         assertTrue(module.strictNullChecks)
+         assertTrue(module.useJavaInstantConversion)
++        assertTrue(module.useUpperBoundsForTypeParameterNullability)
+     }
+ 
+     @Test
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/KotlinInstantiatorsTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/KotlinInstantiatorsTest.kt
+index 7d5d2a01..e3269a49 100644
+--- a/src/test/kotlin/tools/jackson/module/kotlin/KotlinInstantiatorsTest.kt
++++ b/src/test/kotlin/tools/jackson/module/kotlin/KotlinInstantiatorsTest.kt
+@@ -13,7 +13,8 @@ class KotlinInstantiatorsTest {
+         ReflectionCache(10),
+         nullToEmptyCollection = false,
+         nullToEmptyMap = false,
+-        nullIsSameAsDefault = false
++        nullIsSameAsDefault = false,
++        useUpperBoundsForTypeParameterNullability = false
+     )
+ 
+     @Test
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/KotlinModuleTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/KotlinModuleTest.kt
+index 3f24e942..49147c52 100644
+--- a/src/test/kotlin/tools/jackson/module/kotlin/KotlinModuleTest.kt
++++ b/src/test/kotlin/tools/jackson/module/kotlin/KotlinModuleTest.kt
+@@ -13,6 +13,7 @@ import tools.jackson.module.kotlin.KotlinFeature.SingletonSupport
+ import tools.jackson.module.kotlin.KotlinFeature.StrictNullChecks
+ import tools.jackson.module.kotlin.KotlinFeature.UseJavaDurationConversion
+ import tools.jackson.module.kotlin.KotlinFeature.UseJavaInstantConversion
++import tools.jackson.module.kotlin.KotlinFeature.UseUpperBoundsForTypeParameterNullability
+ import kotlin.test.assertNotNull
+ 
+ class KotlinModuleTest {
+@@ -29,6 +30,7 @@ class KotlinModuleTest {
+         assertFalse(module.kotlinPropertyNameAsImplicitName)
+         assertFalse(module.useJavaDurationConversion)
+         assertFalse(module.useJavaInstantConversion)
++        assertFalse(module.useUpperBoundsForTypeParameterNullability)
+     }
+ 
+     @Test
+@@ -43,6 +45,7 @@ class KotlinModuleTest {
+             enable(KotlinPropertyNameAsImplicitName)
+             enable(UseJavaDurationConversion)
+             enable(UseJavaInstantConversion)
++            enable(UseUpperBoundsForTypeParameterNullability)
+         }.build()
+ 
+         assertEquals(123, module.reflectionCacheSize)
+@@ -54,6 +57,7 @@ class KotlinModuleTest {
+         assertTrue(module.kotlinPropertyNameAsImplicitName)
+         assertTrue(module.useJavaDurationConversion)
+         assertTrue(module.useJavaInstantConversion)
++        assertTrue(module.useUpperBoundsForTypeParameterNullability)
+     }
+ 
+     @Test
+@@ -110,6 +114,15 @@ class KotlinModuleTest {
+         assertTrue(module.useJavaInstantConversion)
+     }
+ 
++    @Test
++    fun builder_UseUpperBoundsForTypeParameterNullability() {
++        val module = KotlinModule.Builder().apply {
++            enable(UseUpperBoundsForTypeParameterNullability)
++        }.build()
++
++        assertTrue(module.useUpperBoundsForTypeParameterNullability)
++    }
++
+     @Test
+     fun jdkSerializabilityTest() {
+         val module = KotlinModule.Builder().apply {
+@@ -120,6 +133,7 @@ class KotlinModuleTest {
+             enable(SingletonSupport)
+             enable(StrictNullChecks)
+             enable(UseJavaInstantConversion)
++            enable(UseUpperBoundsForTypeParameterNullability)
+         }.build()
+ 
+         val serialized = jdkSerialize(module)
+@@ -133,6 +147,7 @@ class KotlinModuleTest {
+         assertTrue(deserialized.singletonSupport)
+         assertTrue(deserialized.strictNullChecks)
+         assertTrue(deserialized.useJavaInstantConversion)
++        assertTrue(deserialized.useUpperBoundsForTypeParameterNullability)
+     }
+ 
+     @Test
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/github/GitHub917.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/github/GitHub917.kt
+index 5241eb9e..28f65962 100644
+--- a/src/test/kotlin/tools/jackson/module/kotlin/test/github/GitHub917.kt
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/github/GitHub917.kt
+@@ -6,11 +6,16 @@ import com.fasterxml.jackson.annotation.OptBoolean
+ import org.junit.jupiter.api.Test
+ import org.junit.jupiter.api.assertThrows
+ import tools.jackson.databind.exc.InvalidNullException
++import tools.jackson.module.kotlin.KotlinFeature
+ import tools.jackson.module.kotlin.jsonMapper
+ import tools.jackson.module.kotlin.kotlinModule
+ import tools.jackson.module.kotlin.readValue
+ import kotlin.test.assertEquals
+ 
++/**
++ * Comprehensive tests on the behavior of [KotlinFeature.UseUpperBoundsForTypeParameterNullability]
++ * are located in the `tools.jackson.module.kotlin.test.useUpperBoundsForTypeParameterNullability` package.
++ */
+ class GitHub917 {
+     data class Failing<T>(val data: T)
+ 
+@@ -40,4 +45,20 @@ class GitHub917 {
+         val deserializedValue = mapper.readValue<WorkAround<String?>>(json)
+         assertEquals(value ,deserializedValue)
+     }
++
++    // The reported case is resolved by enabling UseUpperBoundsForTypeParameterNullability
++    // without the workaround.
++    @Test
++    fun fixedByUseUpperBoundsForTypeParameterNullability() {
++        val boundsAwareMapper = jsonMapper {
++            changeDefaultPropertyInclusion { it.withValueInclusion(JsonInclude.Include.NON_NULL) }
++            addModule(kotlinModule { enable(KotlinFeature.UseUpperBoundsForTypeParameterNullability) })
++        }
++
++        val value = Failing<String?>(null)
++        val json = boundsAwareMapper.writeValueAsString(value)
++
++        val deserializedValue = boundsAwareMapper.readValue<Failing<String?>>(json)
++        assertEquals(value, deserializedValue)
++    }
+ }
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/BoundsAwareMapper.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/BoundsAwareMapper.kt
+new file mode 100644
+index 00000000..a660b2ad
+--- /dev/null
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/BoundsAwareMapper.kt
+@@ -0,0 +1,10 @@
++package tools.jackson.module.kotlin.test.useUpperBoundsForTypeParameterNullability
++
++import tools.jackson.databind.ObjectMapper
++import tools.jackson.module.kotlin.KotlinFeature
++import tools.jackson.module.kotlin.jsonMapper
++import tools.jackson.module.kotlin.kotlinModule
++
++internal val boundsAwareMapper: ObjectMapper = jsonMapper {
++    addModule(kotlinModule { enable(KotlinFeature.UseUpperBoundsForTypeParameterNullability) })
++}
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ConstructorParameterNullCheckTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ConstructorParameterNullCheckTest.kt
+new file mode 100644
+index 00000000..26158d10
+--- /dev/null
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ConstructorParameterNullCheckTest.kt
+@@ -0,0 +1,135 @@
++package tools.jackson.module.kotlin.test.useUpperBoundsForTypeParameterNullability
++
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.assertThrows
++import tools.jackson.databind.exc.ValueInstantiationException
++import tools.jackson.module.kotlin.KotlinFeature
++import tools.jackson.module.kotlin.KotlinInvalidNullException
++import tools.jackson.module.kotlin.defaultMapper
++import tools.jackson.module.kotlin.readValue
++import java.io.Serializable
++import kotlin.test.assertNull
++
++/**
++ * Tests for required checks and null checks on constructor arguments typed as a type parameter
++ * by [KotlinFeature.UseUpperBoundsForTypeParameterNullability].
++ */
++class ConstructorParameterNullCheckTest {
++    data class NullableDto<T>(val value: T)
++    data class NonNullDto<T : Any>(val value: T)
++
++    @Test
++    fun simpleTypeParameter() {
++        assertNull(boundsAwareMapper.readValue<NullableDto<String>>("""{}""").value)
++        assertNull(boundsAwareMapper.readValue<NullableDto<String>>("""{"value":null}""").value)
++
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullDto<String>>("""{}""") }
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullDto<String>>("""{"value":null}""") }
++    }
++
++    // Records the behavior with the default settings for comparison.
++    @Test
++    fun defaultBehavior() {
++        // Since the upper bounds are not considered,
++        // missing input fails even if the upper bounds are nullable (the problem reported in #917).
++        assertThrows<KotlinInvalidNullException> { defaultMapper.readValue<NullableDto<String>>("""{}""") }
++
++        // Since the null check by the module is skipped for all type parameters,
++        // null input for a non-null upper bound is only detected by the compiler-generated
++        // null check on instantiation, resulting in an unclear error.
++        assertThrows<ValueInstantiationException> { defaultMapper.readValue<NonNullDto<String>>("""{"value":null}""") }
++    }
++
++    data class NullableExtendsNullableDto<T, U : T>(val value: U)
++    data class NullableExtendsNonNullDto<T : Any, U : T?>(val value: U)
++    data class NonNullExtendsNonNullDto<T : Any, U : T>(val value: U)
++
++    @Test
++    fun typeParameterReferencingTypeParameter() {
++        assertNull(boundsAwareMapper.readValue<NullableExtendsNullableDto<String, String>>("""{}""").value)
++        assertNull(boundsAwareMapper.readValue<NullableExtendsNullableDto<String, String>>("""{"value":null}""").value)
++
++        assertNull(boundsAwareMapper.readValue<NullableExtendsNonNullDto<String, String>>("""{}""").value)
++        assertNull(boundsAwareMapper.readValue<NullableExtendsNonNullDto<String, String>>("""{"value":null}""").value)
++
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.readValue<NonNullExtendsNonNullDto<String, String>>("""{}""")
++        }
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.readValue<NonNullExtendsNonNullDto<String, String>>("""{"value":null}""")
++        }
++    }
++
++    data class NullableWhereDto<T>(val value: T) where T : CharSequence?, T : Comparable<T>?
++    data class NonNullWhereDto<T>(val value: T) where T : CharSequence?, T : Comparable<T>
++
++    // If multiple upper bounds are specified,
++    // the type parameter is nullable only if all of them are nullable.
++    @Test
++    fun multipleUpperBounds() {
++        assertNull(boundsAwareMapper.readValue<NullableWhereDto<String>>("""{}""").value)
++        assertNull(boundsAwareMapper.readValue<NullableWhereDto<String>>("""{"value":null}""").value)
++
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullWhereDto<String>>("""{}""") }
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullWhereDto<String>>("""{"value":null}""") }
++    }
++
++    // Cases where the upper bound is a class defined in Java.
++    data class NullableJavaBoundDto<T : Serializable?>(val value: T)
++    data class NonNullJavaBoundDto<T : Serializable>(val value: T)
++
++    @Test
++    fun javaClassUpperBounds() {
++        assertNull(boundsAwareMapper.readValue<NullableJavaBoundDto<String>>("""{}""").value)
++        assertNull(boundsAwareMapper.readValue<NullableJavaBoundDto<String>>("""{"value":null}""").value)
++
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullJavaBoundDto<String>>("""{}""") }
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullJavaBoundDto<String>>("""{"value":null}""") }
++    }
++
++    // A bound that is a generic class referencing another type parameter is non-null.
++    data class CompositeBoundDto<T, U : List<T>>(val value: U)
++
++    @Test
++    fun compositeUpperBound() {
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.readValue<CompositeBoundDto<Int, List<Int>>>("""{}""")
++        }
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.readValue<CompositeBoundDto<Int, List<Int>>>("""{"value":null}""")
++        }
++    }
++
++    // A definitely non-nullable type parameter can be verified for a non-data class
++    // because KT-86646 only affects the compilation of data classes.
++    class DnnCtorDto<T, U : T & Any>(val value: U)
++
++    @Test
++    fun definitelyNonNullable() {
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<DnnCtorDto<String?, String>>("""{}""") }
++        assertThrows<KotlinInvalidNullException> {
++            boundsAwareMapper.readValue<DnnCtorDto<String?, String>>("""{"value":null}""")
++        }
++    }
++
++    // -----------------------------------------------------------------------------------------------------
++    // Cases that cannot be verified because a data class with a definitely non-nullable type parameter
++    // (e.g. U : T & Any) cannot be compiled due to KT-86646.
++    // https://youtrack.jetbrains.com/issue/KT-86646/
++    // TODO: Revive the following cases and the commented out definitions in RequirednessTest.Dto
++    //       by uncommenting them when the Kotlin version used for the build contains the fix
++    //       (2.4.20 or later).
++    // -----------------------------------------------------------------------------------------------------
++
++    // data class NonNullExtendsNullableDto<T, U : T & Any>(val value: U)
++    //
++    // @Test
++    // fun definitelyNonNullableDataClass() {
++    //     assertThrows<KotlinInvalidNullException> {
++    //         boundsAwareMapper.readValue<NonNullExtendsNullableDto<String?, String>>("""{}""")
++    //     }
++    //     assertThrows<KotlinInvalidNullException> {
++    //         boundsAwareMapper.readValue<NonNullExtendsNullableDto<String?, String>>("""{"value":null}""")
++    //     }
++    // }
++}
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ContentNullCheckTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ContentNullCheckTest.kt
+new file mode 100644
+index 00000000..2c8d044d
+--- /dev/null
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/ContentNullCheckTest.kt
+@@ -0,0 +1,71 @@
++package tools.jackson.module.kotlin.test.useUpperBoundsForTypeParameterNullability
++
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.assertThrows
++import tools.jackson.databind.exc.InvalidNullException
++import tools.jackson.module.kotlin.KotlinFeature
++import tools.jackson.module.kotlin.defaultMapper
++import tools.jackson.module.kotlin.readValue
++import kotlin.test.assertEquals
++
++/**
++ * Tests for null checks by [KotlinFeature.StrictNullChecks] on contents typed as a type parameter
++ * by [KotlinFeature.UseUpperBoundsForTypeParameterNullability].
++ */
++class ContentNullCheckTest {
++    data class NullableBoundListDto<T>(val values: List<T>)
++    data class NonNullBoundListDto<T : Any>(val values: List<T>)
++
++    @Test
++    fun list() {
++        // By default, contents typed as a type parameter are checked regardless of the upper bounds.
++        assertThrows<InvalidNullException> { defaultMapper.readValue<NullableBoundListDto<Int?>>("""{"values":[1,null]}""") }
++
++        // When the upper bounds are considered, null is allowed for nullable-bound contents ...
++        assertEquals(
++            listOf(1, null),
++            boundsAwareMapper.readValue<NullableBoundListDto<Int?>>("""{"values":[1,null]}""").values
++        )
++        // ... while null is still rejected for non-null-bound contents.
++        assertThrows<InvalidNullException> {
++            boundsAwareMapper.readValue<NonNullBoundListDto<Int>>("""{"values":[1,null]}""")
++        }
++    }
++
++    data class NullableBoundMapDto<T>(val values: Map<String, T>)
++    data class NonNullBoundMapDto<T : Any>(val values: Map<String, T>)
++
++    @Test
++    fun map() {
++        assertThrows<InvalidNullException> {
++            defaultMapper.readValue<NullableBoundMapDto<Int?>>("""{"values":{"key":null}}""")
++        }
++
++        assertEquals(
++            mapOf<String, Int?>("key" to null),
++            boundsAwareMapper.readValue<NullableBoundMapDto<Int?>>("""{"values":{"key":null}}""").values
++        )
++        assertThrows<InvalidNullException> {
++            boundsAwareMapper.readValue<NonNullBoundMapDto<Int>>("""{"values":{"key":null}}""")
++        }
++    }
++
++    data class NullableBoundArrayDto<T>(val values: Array<T>)
++    data class NonNullBoundArrayDto<T : Any>(val values: Array<T>)
++
++    @Test
++    fun array() {
++        assertThrows<InvalidNullException> {
++            defaultMapper.readValue<NullableBoundArrayDto<Int?>>("""{"values":[1,null]}""")
++        }
++
++        assertEquals(
++            listOf(1, null),
++            boundsAwareMapper.readValue<NullableBoundArrayDto<Int?>>("""{"values":[1,null]}""").values.toList()
++        )
++        assertThrows<InvalidNullException> {
++            boundsAwareMapper.readValue<NonNullBoundArrayDto<Int>>("""{"values":[1,null]}""")
++        }
++    }
++
++}
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/FactoryParameterNullCheckTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/FactoryParameterNullCheckTest.kt
+new file mode 100644
+index 00000000..cee3eb19
+--- /dev/null
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/FactoryParameterNullCheckTest.kt
+@@ -0,0 +1,101 @@
++package tools.jackson.module.kotlin.test.useUpperBoundsForTypeParameterNullability
++
++import com.fasterxml.jackson.annotation.JsonCreator
++import com.fasterxml.jackson.annotation.JsonProperty
++import org.junit.jupiter.api.Test
++import org.junit.jupiter.api.assertThrows
++import tools.jackson.databind.exc.ValueInstantiationException
++import tools.jackson.module.kotlin.KotlinFeature
++import tools.jackson.module.kotlin.KotlinInvalidNullException
++import tools.jackson.module.kotlin.defaultMapper
++import tools.jackson.module.kotlin.readValue
++import kotlin.test.assertNull
++
++/**
++ * Tests for required checks and null checks on factory function arguments typed as a type parameter
++ * of the function by [KotlinFeature.UseUpperBoundsForTypeParameterNullability].
++ */
++class FactoryParameterNullCheckTest {
++    class NullableFactoryDto private constructor(val value: Any?) {
++        companion object {
++            @JvmStatic
++            @JsonCreator
++            fun <T> create(@JsonProperty("value") value: T): NullableFactoryDto = NullableFactoryDto(value)
++        }
++    }
++
++    class NonNullFactoryDto private constructor(val value: Any?) {
++        companion object {
++            @JvmStatic
++            @JsonCreator
++            fun <T : Any> create(@JsonProperty("value") value: T): NonNullFactoryDto = NonNullFactoryDto(value)
++        }
++    }
++
++    @Test
++    fun simpleTypeParameter() {
++        assertNull(boundsAwareMapper.readValue<NullableFactoryDto>("""{}""").value)
++        assertNull(boundsAwareMapper.readValue<NullableFactoryDto>("""{"value":null}""").value)
++
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullFactoryDto>("""{}""") }
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullFactoryDto>("""{"value":null}""") }
++    }
++
++    // Records the behavior with the default settings for comparison.
++    @Test
++    fun defaultBehavior() {
++        // Since the upper bounds are not considered,
++        // missing input fails even if the upper bounds are nullable.
++        assertThrows<KotlinInvalidNullException> { defaultMapper.readValue<NullableFactoryDto>("""{}""") }
++
++        // Since the null check by the module is skipped for all type parameters,
++        // null input for a non-null upper bound is only detected by the compiler-generated
++        // null check on invocation, resulting in an unclear error.
++        assertThrows<ValueInstantiationException> { defaultMapper.readValue<NonNullFactoryDto>("""{"value":null}""") }
++    }
++
++    class NullableWhereFactoryDto private constructor(val value: Any?) {
++        companion object {
++            @JvmStatic
++            @JsonCreator
++            fun <T> create(@JsonProperty("value") value: T): NullableWhereFactoryDto
++                    where T : CharSequence?, T : Comparable<T>? = NullableWhereFactoryDto(value)
++        }
++    }
++
++    class NonNullWhereFactoryDto private constructor(val value: Any?) {
++        companion object {
++            @JvmStatic
++            @JsonCreator
++            fun <T> create(@JsonProperty("value") value: T): NonNullWhereFactoryDto
++                    where T : CharSequence?, T : Comparable<T> = NonNullWhereFactoryDto(value)
++        }
++    }
++
++    // If multiple upper bounds are specified,
++    // the type parameter is nullable only if all of them are nullable.
++    @Test
++    fun multipleUpperBounds() {
++        assertNull(boundsAwareMapper.readValue<NullableWhereFactoryDto>("""{}""").value)
++        assertNull(boundsAwareMapper.readValue<NullableWhereFactoryDto>("""{"value":null}""").value)
++
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullWhereFactoryDto>("""{}""") }
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<NonNullWhereFactoryDto>("""{"value":null}""") }
++    }
++
++    class DnnFactoryDto private constructor(val value: Any?) {
++        companion object {
++            @JvmStatic
++            @JsonCreator
++            fun <T, U : T & Any> create(@JsonProperty("value") value: U): DnnFactoryDto = DnnFactoryDto(value)
++        }
++    }
++
++    // A definitely non-nullable type parameter can be verified for a factory function
++    // because KT-86646 only affects the compilation of data classes.
++    @Test
++    fun definitelyNonNullable() {
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<DnnFactoryDto>("""{}""") }
++        assertThrows<KotlinInvalidNullException> { boundsAwareMapper.readValue<DnnFactoryDto>("""{"value":null}""") }
++    }
++}
+diff --git a/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/RequirednessTest.kt b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/RequirednessTest.kt
+new file mode 100644
+index 00000000..904dffbb
+--- /dev/null
++++ b/src/test/kotlin/tools/jackson/module/kotlin/test/useUpperBoundsForTypeParameterNullability/RequirednessTest.kt
+@@ -0,0 +1,134 @@
++package tools.jackson.module.kotlin.test.useUpperBoundsForTypeParameterNullability
++
++import org.junit.jupiter.api.Test
++import tools.jackson.databind.BeanDescription
++import tools.jackson.databind.ObjectMapper
++import tools.jackson.module.kotlin.KotlinFeature
++import tools.jackson.module.kotlin.defaultMapper
++import kotlin.reflect.full.memberProperties
++import kotlin.test.assertEquals
++import kotlin.test.assertFalse
++import kotlin.test.assertTrue
++
++/**
++ * Tests for the `required` determination
++ * by [KotlinFeature.UseUpperBoundsForTypeParameterNullability].
++ */
++class RequirednessTest {
++    private fun ObjectMapper.introspect(clazz: Class<*>): List<BeanDescription> = listOf(
++        _serializationContext().introspectBeanDescription(constructType(clazz)),
++        _deserializationContext().introspectBeanDescription(constructType(clazz))
++    )
++
++    private fun ObjectMapper.isRequiredOnSerialization(clazz: Class<*>, propertyName: String): Boolean =
++        _serializationContext().introspectBeanDescription(constructType(clazz))
++            .findProperties().single { it.name == propertyName }.isRequired
++
++    interface I<Nullable1, Nullable2> {
++        val nullableExtendsBaseNullable: Nullable1
++        val nonNullExtendsBaseNullable: Nullable2
++    }
++
++    data class Dto<
++            Nullable,
++            NonNull : Any,
++            NullableExtendsNullable : Nullable,
++            // Cannot be compiled due to KT-86646, uncomment when the fixed Kotlin is used for the build.
++            // NonNullExtendsNullable : Nullable & Any,
++            NullableExtendsNonNull : NonNull?,
++            NonNullExtendsNonNull : NonNull,
++            NullableWhereNullableAndNullable,
++            NonNullWhereNullableAndNonNull,
++            NonNullWhereNonNullAndNonNull
++            >(
++        val nullable: Nullable,
++        val nonNull: NonNull,
++        val nullableExtendsNullable: NullableExtendsNullable,
++        // Cannot be compiled due to KT-86646, uncomment when the fixed Kotlin is used for the build.
++        // val nonNullExtendsNullable: NonNullExtendsNullable,
++        val nullableExtendsNonNull: NullableExtendsNonNull,
++        val nonNullExtendsNonNull: NonNullExtendsNonNull,
++        val nullableWhereNullableAndNullable: NullableWhereNullableAndNullable,
++        val nonNullWhereNullableAndNonNull: NonNullWhereNullableAndNonNull,
++        val nonNullWhereNonNullAndNonNull: NonNullWhereNonNullAndNonNull,
++        override val nullableExtendsBaseNullable: Nullable,
++        override val nonNullExtendsBaseNullable: NonNull
++    ) : I<Nullable, NonNull>
++            where NullableWhereNullableAndNullable : CharSequence?,
++                  NullableWhereNullableAndNullable : Comparable<NullableWhereNullableAndNullable>?,
++                  NonNullWhereNullableAndNonNull : CharSequence?,
++                  NonNullWhereNullableAndNonNull : Comparable<NonNullWhereNullableAndNonNull>,
++                  NonNullWhereNonNullAndNonNull : CharSequence,
++                  NonNullWhereNonNullAndNonNull : Comparable<NonNullWhereNonNullAndNonNull> {
++        companion object {
++            // Only properties prefixed with nonNull should be required.
++            val expectedRequiredness: Map<String, Boolean> = Dto::class.memberProperties.associate {
++                it.name to it.name.startsWith("nonNull")
++            }
++        }
++    }
++
++    @Test
++    fun requirednessByDefault() {
++        // By default, all properties are treated as required
++        // because the upper bounds of the type parameters are not considered.
++        defaultMapper.introspect(Dto::class.java).forEach { desc ->
++            desc.findProperties().forEach {
++                assertTrue(it.isRequired, "Property ${it.name} should be required.")
++            }
++        }
++    }
++
++    @Test
++    fun requirednessIsDeterminedByUpperBounds() {
++        boundsAwareMapper.introspect(Dto::class.java).forEach { desc ->
++            val props = desc.findProperties()
++            assertEquals(Dto.expectedRequiredness.keys, props.map { it.name }.toSet())
++
++            props.forEach {
++                assertEquals(
++                    Dto.expectedRequiredness.getValue(it.name),
++                    it.isRequired,
++                    "Requiredness of ${it.name} is incorrect."
++                )
++            }
++        }
++    }
++
++    open class NullableBase<T>(val fromBase: T)
++    class ChildOfNullableBase(fromBase: String?) : NullableBase<String?>(fromBase)
++
++    open class NonNullBase<T : Any>(val fromBase: T)
++    class ChildOfNonNullBase(fromBase: String) : NonNullBase<String>(fromBase)
++
++    // A property declared in the parent class and not overridden is determined
++    // by the getter/field declared in the parent class,
++    // so it is verified with the serialization introspection
++    // (for deserialization, the requiredness of the concrete constructor parameter
++    // of the child class is merged).
++    @Test
++    fun propertyDeclaredInParentClass() {
++        // By default, the property is treated as required regardless of the upper bounds.
++        assertTrue(defaultMapper.isRequiredOnSerialization(ChildOfNullableBase::class.java, "fromBase"))
++        assertTrue(defaultMapper.isRequiredOnSerialization(ChildOfNonNullBase::class.java, "fromBase"))
++
++        // When the upper bounds are considered,
++        // the upper bounds of the type parameter declared in the parent class are used.
++        assertFalse(boundsAwareMapper.isRequiredOnSerialization(ChildOfNullableBase::class.java, "fromBase"))
++        assertTrue(boundsAwareMapper.isRequiredOnSerialization(ChildOfNonNullBase::class.java, "fromBase"))
++    }
++
++    data class VarDto<T>(var value: T)
++
++    // The upper bounds are also considered for a var property (the setter and the field).
++    @Test
++    fun varProperty() {
++        defaultMapper.introspect(VarDto::class.java).forEach { desc ->
++            assertTrue(desc.findProperties().single().isRequired)
++        }
++
++        boundsAwareMapper.introspect(VarDto::class.java).forEach { desc ->
++            assertFalse(desc.findProperties().single().isRequired)
++        }
++    }
++}

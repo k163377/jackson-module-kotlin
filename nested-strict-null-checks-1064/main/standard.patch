@@ -1,0 +1,163 @@
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+index 02968be..da9305d 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinModule.kt
+@@ -75,6 +75,7 @@ class KotlinModule private constructor(
+ 
+         context.addValueInstantiators(KotlinInstantiators(cache, nullToEmptyCollection, nullToEmptyMap, nullIsSameAsDefault))
+ 
++        if (strictNullChecks) context.addDeserializerModifier(KotlinContainers(cache))
+         if (singletonSupport) {
+             // [module-kotlin#225]: keep Kotlin singletons as singletons
+             context.addDeserializerModifier(KotlinValueDeserializerModifier)
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+index 2196565..972fe23 100644
+--- a/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinNamesAnnotationIntrospector.kt
+@@ -179,16 +179,24 @@ internal class KotlinNamesAnnotationIntrospector(
+                 ?.let { config.constructType(it) }
+         } ?: baseType
+ 
++    // StrictNullChecks for the immediate contents of the parameter, see KotlinStrictNullChecks.kt
+     override fun findSetterInfo(config: MapperConfig<*>, ann: Annotated): JsonSetter.Value = ann.takeIf { strictNullChecks }
+-        ?.let { _ ->
+-            findKotlinParameter(ann)?.let { param ->
+-                if (param.requireStrictNullCheck(ann.type)) {
+-                    JsonSetter.Value.forContentNulls(Nulls.FAIL)
+-                } else {
+-                    null
+-                }
++        ?.let { findKotlinParameter(it) }
++        ?.takeIf { param ->
++            val projection = param.type.contentProjection(ann.type)
++
++            if (config.annotationIntrospector.hasAnySetter(config, ann) == true) {
++                // The property databind builds for an any-setter is the one for each value of the Map,
++                // and this is applied to that property: what matters is the contents of the values.
++                projection?.type
++                    ?.takeIf { projection.variance != KVariance.IN }
++                    ?.contentProjection(ann.type.contentType)
++                    ?.rejectsNull(nested = true) == true
++            } else {
++                projection?.rejectsNull(nested = false) == true
+             }
+         }
++        ?.let { JsonSetter.Value.forContentNulls(Nulls.FAIL) }
+         ?: super.findSetterInfo(config, ann)
+ 
+     override fun findPreferredCreator(
+@@ -224,24 +232,6 @@ internal class KotlinNamesAnnotationIntrospector(
+     }
+ }
+ 
+-private fun KParameter.markedNonNullAt(index: Int): Boolean {
+-    val projection = type.arguments.getOrNull(index) ?: return false
+-
+-    // Contents in a use-site `in` projected position are not checked
+-    // because null may be entered regardless of the nullability of the type argument
+-    // (e.g. Array<in String> may actually be Array<Any?>).
+-    return if (projection.variance == KVariance.IN) {
+-        false
+-    } else {
+-        projection.type?.isMarkedNullable == false
+-    }
+-}
+-
+-private fun KParameter.requireStrictNullCheck(type: JavaType): Boolean =
+-    ((type.isArrayType || type.isCollectionLikeType) && this.markedNonNullAt(0)) ||
+-            (type.isMapLikeType && this.markedNonNullAt(1))
+-
+-
+ // If it is not a Kotlin class or an Enum, Creator is not used
+ private fun AnnotatedClass.creatableKotlinClass(): KClass<*>? = annotated
+     .takeIf { it.isKotlinClass() && !it.isEnum }
+diff --git a/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt b/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt
+new file mode 100644
+index 0000000..948e725
+--- /dev/null
++++ b/src/main/kotlin/tools/jackson/module/kotlin/KotlinStrictNullChecks.kt
+@@ -0,0 +1,84 @@
++package tools.jackson.module.kotlin
++
++import com.fasterxml.jackson.annotation.Nulls
++import tools.jackson.databind.*
++import tools.jackson.databind.annotation.JacksonStdImpl
++import tools.jackson.databind.deser.ValueDeserializerModifier
++import tools.jackson.databind.deser.std.DelegatingDeserializer
++import tools.jackson.databind.introspect.AnnotatedParameter
++import tools.jackson.databind.type.ArrayType
++import tools.jackson.databind.type.CollectionType
++import tools.jackson.databind.type.MapType
++import tools.jackson.databind.util.ClassUtil
++import kotlin.reflect.*
++import kotlin.reflect.full.allSupertypes
++import kotlin.reflect.full.withNullability
++
++/** Resolve the element or map value as declared in Kotlin, including reordered type parameters. */
++internal fun KType.contentProjection(type: JavaType): KTypeProjection? {
++    if (type.isArrayType) return arguments.firstOrNull()
++    if (!type.isCollectionLikeType && !type.isMapLikeType) return null
++    val raw = classifier as? KClass<*> ?: return null
++    val target = if (type.isMapLikeType) Map::class else Iterable::class
++    val index = if (type.isMapLikeType) 1 else 0
++    if (raw == target || raw == List::class || raw == Set::class || raw == Collection::class) {
++        return arguments.getOrNull(index)
++    }
++
++    // For Tagged<Tag, E> : ArrayList<E>(), Iterable<E> identifies E as the element.
++    val inherited = raw.allSupertypes.firstOrNull { it.classifier == target }
++        ?.arguments?.getOrNull(index) ?: return null
++    // A fixed element declared in Java has no Kotlin nullability, even if reflection shows String.
++    val parameter = inherited.type?.classifier as? KTypeParameter ?: return inherited.takeIf { raw.java.isKotlinClass() }
++    val actual = arguments.getOrNull(raw.typeParameters.indexOf(parameter)) ?: return null
++    val argument = actual.type ?: return null
++    // A subtype can declare nullable elements even for a non-null argument, e.g. ArrayList<E?>.
++    return if (inherited.type?.isMarkedNullable == true) actual.copy(type = argument.withNullability(true)) else actual
++}
++
++// Preserve the existing immediate-content check for type parameters. At newly checked levels,
++// JavaType cannot distinguish T = String from T = String?, so require a non-null bound.
++internal fun KTypeProjection.rejectsNull(nested: Boolean): Boolean {
++    val content = type ?: return false
++    if (variance == KVariance.IN || content.isMarkedNullable) return false
++    val parameter = content.classifier as? KTypeParameter ?: return true
++    return !nested || parameter.upperBounds.any { !it.isMarkedNullable && it.classifier is KClass<*> }
++}
++
++
++internal class KotlinContainers(private val cache:ReflectionCache) : ValueDeserializerModifier() {
++    private fun wrap(d: ValueDeserializer<*>):ValueDeserializer<*> =
++        if (ClassUtil.isJacksonStdImpl(d)) Standard(d) else d
++
++    override fun modifyArrayDeserializer(config: DeserializationConfig, type: ArrayType, bean: BeanDescription.Supplier, deserializer:ValueDeserializer<*>) = wrap(deserializer)
++    override fun modifyMapDeserializer(config: DeserializationConfig, type: MapType, bean: BeanDescription.Supplier, deserializer:ValueDeserializer<*>) = wrap(deserializer)
++    override fun modifyCollectionDeserializer(config: DeserializationConfig, type: CollectionType, bean: BeanDescription.Supplier, deserializer:ValueDeserializer<*>) = wrap(deserializer)
++
++    @JacksonStdImpl
++    private inner class Standard(d:ValueDeserializer<*>) : DelegatingDeserializer(d) {
++        override fun newDelegatingInstance(d:ValueDeserializer<*>) = Standard(d)
++        override fun createContextual(ctxt: DeserializationContext, prop: BeanProperty?): ValueDeserializer<*> {
++            val checked = if (prop != null && needsCheck(prop)) Fail(prop) else prop
++            return _delegatee.createContextual(ctxt, checked)
++        }
++    }
++
++    private fun needsCheck(prop: BeanProperty):Boolean {
++        val member = prop.member as? AnnotatedParameter ?: return false
++        val target = prop.type
++        var t = member.type
++        if (t.contentType?.isContainerType != true || !target.isContainerType || t == target) return false
++        var k = cache.findKotlinParameter(member)?.type ?: return false
++        while (t != target && t.isContainerType) {
++            val p = k.contentProjection(t) ?: return false
++            if (p.variance == KVariance.IN) return false
++            k = p.type ?: return false
++            t = t.contentType ?: return false
++        }
++        return t == target && k.contentProjection(t)?.rejectsNull(true) == true
++    }
++    private class Fail(p:BeanProperty) : BeanProperty.Delegating(p) {
++        val md = p.metadata.withNulls(p.metadata.valueNulls, Nulls.FAIL)
++        override fun getMetadata() = md
++    }
++}

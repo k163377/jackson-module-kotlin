@@ -1,0 +1,5 @@
+type	[null]	[[null]]
+List<List<Int>>	InvalidNullException	InvalidNullException
+List<List<Int?>>	InvalidNullException	InvalidNullException
+List<List<Int>?>	[null]	[[null]]
+List<List<Int?>?>	[null]	[[null]]

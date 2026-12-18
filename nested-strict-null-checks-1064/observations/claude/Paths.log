@@ -1,0 +1,6 @@
+factory-any-true={foo=[[1]]}
+factory-normal-true=[[1]]
+factory-delegate-true=[[47]]
+factory-any-false={foo=[[1]]}
+factory-normal-false=[[1]]
+factory-delegate-false=[[47]]
