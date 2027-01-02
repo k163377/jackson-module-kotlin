@@ -28,6 +28,7 @@ import kotlin.reflect.KMutableProperty1
 import kotlin.reflect.KParameter
 import kotlin.reflect.KProperty1
 import kotlin.reflect.KType
+import kotlin.reflect.KTypeParameter
 import kotlin.reflect.KVariance
 import kotlin.reflect.full.createType
 import kotlin.reflect.full.declaredMemberProperties
@@ -197,9 +198,14 @@ internal class KotlinNamesAnnotationIntrospector(
         findKotlinParameter(a)?.let { param ->
             val rawType = a.rawType
             (param.type.classifier as? KClass<*>)
-                ?.java
-                ?.takeIf { it.isUnboxableValueClass() && it != rawType }
-                ?.let { config.constructType(it) }
+                ?.takeIf { it.java.isUnboxableValueClass() && it.java != rawType }
+                ?.let {
+                    // The arguments of type parameters declared outside the value class are unknown here.
+                    if (param.type.containsTypeParameter()) return@let config.constructType(it.java)
+
+                    // The javaType of param.type is the unboxed type, so a type with the same arguments is created.
+                    config.typeFactory.constructType(it.createType(param.type.arguments).javaType)
+                }
         } ?: baseType
 
     override fun findSetterInfo(config: MapperConfig<*>, ann: Annotated): JsonSetter.Value = ann.takeIf { strictNullChecks }
@@ -246,6 +252,9 @@ internal class KotlinNamesAnnotationIntrospector(
         val UNIT_TYPE: KType by lazy { Unit::class.createType() }
     }
 }
+
+private fun KType.containsTypeParameter(): Boolean =
+    classifier is KTypeParameter || arguments.any { it.type?.containsTypeParameter() == true }
 
 private fun KParameter.markedNonNullAt(index: Int): Boolean {
     val projection = type.arguments.getOrNull(index) ?: return false

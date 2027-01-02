@@ -2,6 +2,9 @@ package tools.jackson.module.kotlin
 
 import com.fasterxml.jackson.annotation.JsonCreator
 import tools.jackson.core.JacksonException
+import tools.jackson.databind.DeserializationConfig
+import tools.jackson.databind.JavaType
+import tools.jackson.databind.type.TypeBindings
 import tools.jackson.databind.util.ClassUtil
 import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
@@ -49,6 +52,20 @@ internal fun KType.erasedType(): Class<out Any> = this.jvmErasure.java
 internal fun AnnotatedElement.hasCreatorAnnotation(): Boolean = getAnnotation(JsonCreator::class.java)
     ?.let { it.mode != JsonCreator.Mode.DISABLED }
     ?: false
+
+// Resolve the type of the argument of a creator that is compiled into a static function of the value class.
+// Only constructor-impl shares type parameters with the value class;
+// those of a factory function are its own, even if they have the same name.
+internal fun Method.resolveInputType(valueClassType: JavaType, config: DeserializationConfig): JavaType {
+    val bindings = valueClassType.bindings.takeIf { name == "constructor-impl" && !it.isEmpty }
+        // Unknown type arguments are treated as Any, because their upper bound may not be deserializable.
+        ?: typeParameters.fold(TypeBindings.emptyBindings()) { acc, param -> acc.withUnboundVariable(param.name) }
+    val resolved = config.typeFactory.resolveMemberType(genericParameterTypes[0], bindings)
+
+    // Any for an unknown type argument may be wider than the type accepted by the creator.
+    return resolved.takeIf { parameterTypes[0].isAssignableFrom(it.rawClass) }
+        ?: config.constructType(parameterTypes[0])
+}
 
 // Determine if the unbox result of value class is nullable
 internal fun KClass<*>.wrapsNullable(): Boolean =

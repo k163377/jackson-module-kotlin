@@ -174,7 +174,7 @@ internal sealed class NoConversionCreatorBoxDeserializer<S, D : Any>(
 // because a speedup due to rtype matching of filterReturnValue can be expected for the specified type.
 internal class HasConversionCreatorWrapsSpecifiedBoxDeserializer<S, D : Any>(
     creator: Method,
-    private val inputType: Class<*>,
+    private val inputType: JavaType,
     converter: ValueClassBoxConverter<S, D>,
 ) : WrapsNullableValueClassDeserializer<D>(converter.boxedClass) {
     private val handle: MethodHandle
@@ -199,14 +199,14 @@ internal class HasConversionCreatorWrapsSpecifiedBoxDeserializer<S, D : Any>(
     private fun instantiate(input: Any?): D = handle.invokeExact(input) as D
 
     override fun deserialize(p: JsonParser, ctxt: DeserializationContext): D {
-        val input = p.readValueAs(inputType)
+        val input = ctxt.readValue<Any?>(p, inputType)
         return instantiate(input)
     }
 }
 
 internal class WrapsAnyValueClassBoxDeserializer<S, D : Any>(
     creator: Method,
-    private val inputType: Class<*>,
+    private val inputType: JavaType,
     converter: GenericValueClassBoxConverter<S, D>,
 ) : WrapsNullableValueClassDeserializer<D>(converter.boxedClass) {
     private val handle: MethodHandle
@@ -229,7 +229,7 @@ internal class WrapsAnyValueClassBoxDeserializer<S, D : Any>(
     private fun instantiate(input: Any?): D = handle.invokeExact(input) as D
 
     override fun deserialize(p: JsonParser, ctxt: DeserializationContext): D {
-        val input = p.readValueAs(inputType)
+        val input = ctxt.readValue<Any?>(p, inputType)
         return instantiate(input)
     }
 }
@@ -263,7 +263,7 @@ internal class KotlinDeserializers(
 ) : Deserializers.Base() {
     override fun findBeanDeserializer(
         type: JavaType,
-        config: DeserializationConfig?,
+        config: DeserializationConfig,
         beanDescRef: BeanDescription.Supplier?,
     ): ValueDeserializer<*>? {
         val rawClass = type.rawClass
@@ -290,11 +290,11 @@ internal class KotlinDeserializers(
                         if (inputType == unboxedClass) {
                             NoConversionCreatorBoxDeserializer.create(it, converter)
                         } else {
-                            HasConversionCreatorWrapsSpecifiedBoxDeserializer(it, inputType, converter)
+                            HasConversionCreatorWrapsSpecifiedBoxDeserializer(it, it.resolveInputType(type, config), converter)
                         }
                     }
                     is GenericValueClassBoxConverter ->
-                        WrapsAnyValueClassBoxDeserializer(it, it.parameterTypes[0], converter)
+                        WrapsAnyValueClassBoxDeserializer(it, it.resolveInputType(type, config), converter)
                 }
             }
             else -> null
