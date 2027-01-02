@@ -10,8 +10,8 @@ import tools.jackson.databind.util.ClassUtil
 import java.lang.invoke.MethodHandle
 import java.lang.invoke.MethodHandles
 import java.lang.reflect.Method
+import java.lang.reflect.Type
 import java.util.UUID
-import kotlin.reflect.KClass
 import kotlin.reflect.full.primaryConstructor
 import kotlin.reflect.jvm.javaMethod
 
@@ -73,7 +73,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
 ) : KeyDeserializer() {
     private val boxedClass: Class<D> = converter.boxedClass
 
-    protected abstract val unboxedClass: Class<*>
+    protected abstract val unboxedType: Type
     protected val handle: MethodHandle = MethodHandles.filterReturnValue(creatorHandle, converter.boxHandle)
 
     // Based on databind error
@@ -85,7 +85,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
     protected abstract fun invokeExact(value: S): D
 
     final override fun deserializeKey(key: String?, ctxt: DeserializationContext): Any {
-        val unboxedJavaType = ctxt.constructType(unboxedClass)
+        val unboxedJavaType = ctxt.constructType(unboxedType)
 
         return try {
             // findKeyDeserializer does not return null, and an exception will be thrown if not found.
@@ -112,7 +112,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
         converter: IntValueClassBoxConverter<D>,
         creator: Method,
     ) : WrapsSpecified<Int, D>(converter, creator) {
-        override val unboxedClass: Class<*> get() = Int::class.java
+        override val unboxedType: Type get() = Int::class.java
 
         @Suppress("UNCHECKED_CAST")
         override fun invokeExact(value: Int): D = handle.invokeExact(value) as D
@@ -122,7 +122,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
         converter: LongValueClassBoxConverter<D>,
         creator: Method,
     ) : WrapsSpecified<Long, D>(converter, creator) {
-        override val unboxedClass: Class<*> get() = Long::class.java
+        override val unboxedType: Type get() = Long::class.java
 
         @Suppress("UNCHECKED_CAST")
         override fun invokeExact(value: Long): D = handle.invokeExact(value) as D
@@ -132,7 +132,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
         converter: StringValueClassBoxConverter<D>,
         creator: Method,
     ) : WrapsSpecified<String?, D>(converter, creator) {
-        override val unboxedClass: Class<*> get() = String::class.java
+        override val unboxedType: Type get() = String::class.java
 
         @Suppress("UNCHECKED_CAST")
         override fun invokeExact(value: String?): D = handle.invokeExact(value) as D
@@ -142,7 +142,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
         converter: JavaUuidValueClassBoxConverter<D>,
         creator: Method,
     ) : WrapsSpecified<UUID?, D>(converter, creator) {
-        override val unboxedClass: Class<*> get() = UUID::class.java
+        override val unboxedType: Type get() = UUID::class.java
 
         @Suppress("UNCHECKED_CAST")
         override fun invokeExact(value: UUID?): D = handle.invokeExact(value) as D
@@ -151,19 +151,19 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
     internal class WrapsAny<S, D : Any>(
         converter: GenericValueClassBoxConverter<S, D>,
         creator: Method,
+        override val unboxedType: JavaType,
     ) : ValueClassKeyDeserializer<S, D>(
         converter,
         unreflectAsTypeWithAccessibilityModification(creator, ANY_TO_ANY_METHOD_TYPE),
     ) {
-        override val unboxedClass: Class<*> = creator.returnType
-
         @Suppress("UNCHECKED_CAST")
         override fun invokeExact(value: S): D = handle.invokeExact(value) as D
     }
 
     companion object {
         fun createOrNull(
-            boxedClass: KClass<*>,
+            type: JavaType,
+            config: DeserializationConfig,
             cache: ReflectionCache
         ): ValueClassKeyDeserializer<*, *>? {
             // primaryConstructor.javaMethod for the value class returns constructor-impl
@@ -171,6 +171,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
             // This is because it is based on the WrapsNullableValueClassBoxDeserializer.
             // Also, as far as I could research, there was no such functionality as JsonKeyCreator,
             // so it was not taken into account.
+            val boxedClass = type.rawClass.kotlin
             val creator = boxedClass.primaryConstructor?.javaMethod ?: return null
             val converter = cache.getValueClassBoxConverter(creator.returnType, boxedClass)
 
@@ -179,7 +180,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
                 is LongValueClassBoxConverter -> WrapsLong(converter, creator)
                 is StringValueClassBoxConverter -> WrapsString(converter, creator)
                 is JavaUuidValueClassBoxConverter -> WrapsJavaUuid(converter, creator)
-                is GenericValueClassBoxConverter -> WrapsAny(converter, creator)
+                is GenericValueClassBoxConverter -> WrapsAny(converter, creator, creator.resolveInputType(type, config))
             }
         }
     }
@@ -188,7 +189,7 @@ internal sealed class ValueClassKeyDeserializer<S, D : Any>(
 internal class KotlinKeyDeserializers(private val cache: ReflectionCache) : JDKKeyDeserializers() {
     override fun findKeyDeserializer(
         type: JavaType,
-        config: DeserializationConfig?,
+        config: DeserializationConfig,
         beanDescRef: BeanDescription.Supplier?,
     ): KeyDeserializer? {
         val rawClass = type.rawClass
@@ -198,7 +199,7 @@ internal class KotlinKeyDeserializers(private val cache: ReflectionCache) : JDKK
             rawClass == UShort::class.java -> UShortKeyDeserializer
             rawClass == UInt::class.java -> UIntKeyDeserializer
             rawClass == ULong::class.java -> ULongKeyDeserializer
-            rawClass.isUnboxableValueClass() -> ValueClassKeyDeserializer.createOrNull(rawClass.kotlin, cache)
+            rawClass.isUnboxableValueClass() -> ValueClassKeyDeserializer.createOrNull(type, config, cache)
             else -> null
         }
     }

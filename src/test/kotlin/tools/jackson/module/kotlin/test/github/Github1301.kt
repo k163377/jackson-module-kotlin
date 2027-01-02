@@ -2,6 +2,7 @@ package tools.jackson.module.kotlin.test.github
 
 import com.fasterxml.jackson.annotation.JsonCreator
 import org.junit.jupiter.api.assertThrows
+import tools.jackson.databind.exc.InvalidFormatException
 import tools.jackson.databind.exc.MismatchedInputException
 import tools.jackson.module.kotlin.defaultMapper
 import tools.jackson.module.kotlin.readValue
@@ -141,5 +142,19 @@ class Github1301 {
         val result = defaultMapper.readValue<Wrapping<List<String>>>("\"a\"")
 
         assertEquals(Wrapping(listOf("a")), result)
+    }
+
+    @Test
+    fun typeArgumentIsUsedForMapKey() {
+        val result = defaultMapper.readValue<Map<Box<Int>, String>>("""{"1":"a"}""")
+
+        assertEquals(mapOf(Box(1) to "a"), result)
+    }
+
+    @Test
+    fun mismatchedMapKeyIsRejected() {
+        assertThrows<InvalidFormatException> {
+            defaultMapper.readValue<Map<Box<Int>, String>>("""{"a":"a"}""")
+        }
     }
 }
